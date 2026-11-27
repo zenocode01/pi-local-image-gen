@@ -28,6 +28,10 @@ LIST=(
   "Comfy-Org/Qwen-Image|master|split_files|diffusion_models/qwen_image_fp8mixed.safetensors"
   "Comfy-Org/Qwen-Image|master|split_files|text_encoders/qwen_2.5_vl_7b_nvfp4.safetensors"
   "Comfy-Org/Qwen-Image|master|split_files|vae/qwen_image_vae.safetensors"
+  # SeedVR2 超分 — ComfyUI 0.46 原生支持; 官方图像超分模板用 int8_convrot(7.8GB, 12GB 卡可跑 4K)
+  # 要省显存可换 diffusion_models/seedvr2_7b_nvfp4.safetensors(4.76GB), 但官方推荐 int8
+  "Comfy-Org/SeedVR2|master||diffusion_models/seedvr2_7b_int8_convrot.safetensors"
+  "Comfy-Org/SeedVR2|master||vae/seedvr2_ema_vae_fp16.safetensors"
 )
 
 for e in "${LIST[@]}"; do

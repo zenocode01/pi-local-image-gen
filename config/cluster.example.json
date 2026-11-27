@@ -32,5 +32,13 @@
       "donor": "cpu",
       "ports": [8202]
     }
+  },
+  "upscale": {
+    "unet": "seedvr2_7b_int8_convrot.safetensors",
+    "vae": "seedvr2_ema_vae_fp16.safetensors",
+    "ports": [8202],
+    "color": "lab",
+    "tile": 512,
+    "overlap": 128
   }
 }

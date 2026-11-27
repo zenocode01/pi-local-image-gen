@@ -2,6 +2,8 @@
 
 把一台(或多台)跑着 **ComfyUI** 的机器接成 pi 的 `generate_image` 工具：生成的图片作为 image block 直接回到模型上下文里，模型能「看见」自己画的图；**用哪个模型由用户选**（`/image-model` 设默认，或调用时传 `model` 临时覆盖）。
 
+另附 `upscale_image` 工具（SeedVR2 7B 超分），**要更大尺寸优先用超分而不是提高生成分辨率**。
+
 集群拓扑、模型、权重文件名、采样参数全部来自一个 JSON 配置文件，代码里没有硬编码。
 
 ## 安装
@@ -53,6 +55,8 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 
    不打补丁时 DisTorch 节点会**静默失败**（提交后 `Prompt executed in 0.01 seconds`，显存毫无变化）。
 
+4. **只有用 `upscale_image` 才需要** SeedVR2 权重，已在 `weights-modelscope.sh` 清单里。ComfyUI 0.46 自带 SeedVR2 节点，不需要任何扩展；workflow 对应官方模板 `utility_seedvr2_7b_int8_upscale_image.json`（参数以 `/object_info` 为准，关键：`steps=1`、`cfg=1`、encode/decode 走 Tiled）。
+
 ## 配置
 
 文件位置：`~/.pi/agent/pi-local-image-gen.json`（用环境变量 `PI_IMAGE_CLUSTER` 可指定别的路径）。
@@ -95,6 +99,7 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 | `sampler` / `scheduler` / `steps` / `cfg` | KSampler 参数 |
 | `shift` | 存在则插入 `ModelSamplingAuraFlow(shift)`，Z-Image 需要 `3.0`，Qwen 系不要 |
 | `loader` | `"plain"` 或 `"distorch"`（后者需 ComfyUI-MultiGPU） |
+| `upscale` | SeedVR2 超分配置：`unet` / `vae` / `ports` / `color`(`lab`\|`wavelet`\|`adain`\|`none`) / `tile` / `overlap`。与生图模型共用 `ports` 时，同一时刻只会有一个任务在跑（锁按网关而非按模型） |
 | `expert` / `donor` | DisTorch 配额串与捐赠设备，如 `"cuda:0,11gb;cpu,*"` |
 | `ports` | 该模型可用的 ComfyUI 端口列表；每个端口同一时刻只跑一个请求，全忙会明确报「换 model」而不是排队死等 |
 
@@ -124,8 +129,20 @@ Z-Image 的权威配置来自 ComfyUI 自带 blueprints（`Text to Image (Z-Imag
 
 稳态并行吞吐 ≈ **0.69 张/秒**（4×Z + 3×Turbo + 1×20B）。
 
+### 超分 vs 直出高分辨率（重要）
+
+| 路径 | 耗时 | 显存峰值 | 质量 |
+|---|---|---|---|
+| 直出 1024² | 10.0 s | ~8.7 GB | 干净 |
+| 直出 2560×1440 | 37.0 s | ~10.0 GB | 干净 |
+| 直出 3840×2160 | **119.7 s** | 10.0 GB | **前景出现文字碎片/色块伪影** |
+| 1440p 生成 + SeedVR2 ×1.5 超分到 4K | **37.0 + 16.7 = 53.7 s** | 10.4 GB（余量 1.5 GB） | 无伪影，水下沙地纹理可见 |
+
+原因：DiT 在远超训练分辨率的 token 网格上工作会把高频区域「读成」文字/标识。SeedVR2 是 `steps=1` 的单步修复放大，反而又快又干净，`color_correction_method: "lab"` 会把颜色回贴到原图。
+
 ## 故障排查
 
+- **大分辨率直出出现局部文字碎片/色块** → 不是 bug，是 DiT 超出训练分辨率的语义漂移；改用 `upscale_image`（先生成 1024²–1440p 再超分）。
 - **DisTorch 提交后 0.01 秒返回、显存不变** → 没打兼容补丁，见上。
 - **测速拿到 0.01–0.5 秒的假数据** → ComfyUI 按 prompt 文本 + seed + 图结构做缓存，重复测速必须换 seed。
 - **跑完再查 `nvidia-smi` 显存回落** → `eject_models: false` 之外，用 `true` 时权重会卸载；要测真实分布得在运行期间另起进程采样。

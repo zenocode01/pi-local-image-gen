@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 - 2026-11-27
+
+- 新增 `upscale_image` 工具：SeedVR2 7B int8 超分/修复放大，用 ComfyUI 0.46 原生节点（`SeedVR2Preprocess` / `SeedVR2Conditioning` / `SeedVR2PostProcessing` + `VAEEncodeTiled`/`VAEDecodeTiled`），不需要第三方扩展。
+- 配置新增 `upscale` 段（`unet` / `vae` / `ports` / `color` / `tile` / `overlap`）。
+- 实测对比：1440p→4K 超分 **16.7 s**；直出 4K **119.7 s** 且前景出现局部文字碎片伪影——要更大尺寸应优先超分而不是提高生成分辨率。
+- `deploy/weights-modelscope.sh` 加入 SeedVR2 权重条目。
+
 ## 1.0.0 - 2026-11-27
 
 首次发布。

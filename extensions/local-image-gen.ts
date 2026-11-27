@@ -34,7 +34,16 @@ type ModelSpec = {
 	ports: number[];
 };
 
-type Cluster = { host: string; defaultModel: string; models: Record<string, ModelSpec> };
+type Cluster = { host: string; defaultModel: string; models: Record<string, ModelSpec>; upscale?: UpscaleSpec };
+
+type UpscaleSpec = {
+	unet: string;
+	vae: string;
+	ports: number[];
+	color: string; // lab | wavelet | adain | none
+	tile: number;
+	overlap: number;
+};
 
 // 内置默认: work-03, 8×RTX 3080 Ti 12GB, 每卡一个 ComfyUI 实例
 const DEFAULT_CLUSTER: Cluster = {
@@ -87,6 +96,14 @@ const DEFAULT_CLUSTER: Cluster = {
 			ports: [8195],
 		},
 	},
+	upscale: {
+		unet: "seedvr2_7b_int8_convrot.safetensors",
+		vae: "seedvr2_ema_vae_fp16.safetensors",
+		ports: [8195], // 与 qwen20b 共享: 两个都是低频重任务, 不动 turbo 实例数
+		color: "lab",
+		tile: 512,
+		overlap: 128,
+	},
 };
 
 function cfgPath(): string {
@@ -126,6 +143,7 @@ function loadCluster() {
 			host: raw?.host ?? DEFAULT_CLUSTER.host,
 			defaultModel: raw?.defaultModel && models[raw.defaultModel] ? raw.defaultModel : DEFAULT_CLUSTER.defaultModel,
 			models,
+			upscale: raw?.upscale ? { ...(DEFAULT_CLUSTER.upscale as UpscaleSpec), ...raw.upscale } : DEFAULT_CLUSTER.upscale,
 		};
 		cfgFile = p;
 	} catch (err: any) {
@@ -192,6 +210,10 @@ async function jsonRequest(base: string, path: string, body?: unknown, signal?: 
 }
 
 async function waitHistory(base: string, pid: string, signal?: AbortSignal, timeoutMs = 600_000) {
+	return waitHistoryNode(base, pid, "10", signal, timeoutMs);
+}
+
+async function waitHistoryNode(base: string, pid: string, node: string, signal?: AbortSignal, timeoutMs = 600_000) {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		const h = await jsonRequest(base, `/history/${pid}`, undefined, signal);
@@ -203,7 +225,7 @@ async function waitHistory(base: string, pid: string, signal?: AbortSignal, time
 					.join(" | ");
 				throw new Error(msg || "ComfyUI 执行失败");
 			}
-			const images = entry.outputs?.["10"]?.images;
+			const images = entry.outputs?.[node]?.images;
 			if (images?.length) return images[0];
 		}
 		await new Promise((r) => setTimeout(r, 400));
@@ -211,9 +233,37 @@ async function waitHistory(base: string, pid: string, signal?: AbortSignal, time
 	throw new Error("等待出图超时");
 }
 
-function pickPort(m: ModelSpec): number | null {
+function pickPort(m: ModelSpec | UpscaleSpec): number | null {
 	for (const p of m.ports) if (!busy.has(p)) return p;
 	return null;
+}
+
+// SeedVR2 超分, 对应官方 workflow utility_seedvr2_7b_int8_upscale_image.json
+// 关键: steps=1 cfg=1 euler/simple; encode/decode 用 Tiled(tile 512 overlap 128) 才能在 12GB 上跑 4K
+function upscaleWorkflow(u: UpscaleSpec, image: string, w: number, h: number, seed: number) {
+	return {
+		"1": { class_type: "LoadImage", inputs: { image, upload: "image" } },
+		"2": { class_type: "ImageScale", inputs: { image: ["1", 0], upscale_method: "lanczos", width: w, height: h, crop: "center" } },
+		"3": { class_type: "SeedVR2Preprocess", inputs: { resized_images: ["2", 0] } },
+		"4": { class_type: "VAELoader", inputs: { vae_name: u.vae } },
+		"5": { class_type: "VAEEncodeTiled", inputs: { pixels: ["3", 0], vae: ["4", 0], tile_size: u.tile, overlap: u.overlap, temporal_size: 4096, temporal_overlap: 8 } },
+		"6": { class_type: "UNETLoader", inputs: { unet_name: u.unet, weight_dtype: "default" } },
+		"7": { class_type: "SeedVR2Conditioning", inputs: { model: ["6", 0], vae_conditioning: ["5", 0] } },
+		"8": { class_type: "KSampler", inputs: { model: ["6", 0], positive: ["7", 0], negative: ["7", 1], latent_image: ["5", 0],
+			seed, steps: 1, cfg: 1.0, sampler_name: "euler", scheduler: "simple", denoise: 1.0 } },
+		"9": { class_type: "VAEDecodeTiled", inputs: { samples: ["8", 0], vae: ["4", 0], tile_size: u.tile, overlap: u.overlap, temporal_size: 4096, temporal_overlap: 8 } },
+		"10": { class_type: "SeedVR2PostProcessing", inputs: { images: ["9", 0], original_resized_images: ["3", 0], color_correction_method: u.color } },
+		"11": { class_type: "SaveImage", inputs: { images: ["10", 0], filename_prefix: "agent/up" } },
+	};
+}
+
+async function uploadImage(base: string, buf: Buffer, name: string, signal?: AbortSignal) {
+	const fd = new FormData();
+	fd.append("image", new Blob([buf]), name);
+	const res = await fetch(base + "/upload/image", { method: "POST", body: fd, signal });
+	if (!res.ok) throw new Error(`/upload/image -> HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+	const j = await res.json();
+	return (j?.name ?? name) as string;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -280,6 +330,70 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// SeedVR2 超分: 比直接提高生成分辨率又快又好(实测 1440p→4K 16.7s, 直出 4K 119.7s 且有局部伪影)
+	pi.registerTool({
+		name: "upscale_image",
+		label: "Upscale image",
+		description:
+			"用 SeedVR2(7B int8) 对图片做超分/修复放大。要更大尺寸时优先用它而不是提高 generate_image 的分辨率: " +
+			"实测 1440p→4K 只需 17s, 而直出 4K 要 120s 且会出现局部伪影。输入本地图片路径, 返回放大后的图片与保存路径。",
+		parameters: Type.Object({
+			input: Type.String({ description: "本地图片路径（例如 generate_image 返回的本地文件）" }),
+			scale: Type.Optional(Type.Number({ description: "放大倍数, 默认 2；与 width/height 二选一" })),
+			width: Type.Optional(Type.Number({ description: "目标宽（给定则忽略 scale）" })),
+			height: Type.Optional(Type.Number({ description: "目标高（给定则忽略 scale）" })),
+			color: Type.Optional(Type.String({ description: "颜色校正: lab(默认, 最保色) | wavelet(保留高频细节) | adain(最快) | none(只做几何对齐)" })),
+			save: Type.Optional(Type.String({ description: "保存路径（可选, 省略则存到默认输出目录）" })),
+		}),
+		async execute(_id, args, signal) {
+			const u = cluster.upscale;
+			if (!u) return { content: [{ type: "text", text: "未配置 upscale(SeedVR2)。在配置文件里加 upscale 段: { unet, vae, ports }。" }], details: { error: "no_upscale" }, isError: true };
+			let src: Buffer;
+			try {
+				src = readFileSync(args.input);
+			} catch {
+				return { content: [{ type: "text", text: `读不到输入图片: ${args.input}` }], details: { error: "bad_input" }, isError: true };
+			}
+			const port = pickPort(u);
+			if (port === null) return { content: [{ type: "text", text: `SeedVR2 的 ${u.ports.length} 个实例都在忙, 稍后重试。` }], details: { error: "all_busy" }, isError: true };
+			busy.add(port);
+			const base = `http://${cluster.host}:${port}`;
+			try {
+				let sw = 0, sh = 0;
+				if (src.slice(1, 4).toString() === "PNG") { sw = src.readUInt32BE(16); sh = src.readUInt32BE(20); }
+				const scale = args.scale ?? 2;
+				const w = args.width ?? (sw ? Math.round(sw * scale) : 0);
+				const h = args.height ?? (sh ? Math.round(sh * scale) : 0);
+				if (!w || !h) throw new Error("无法确定目标尺寸, 请显式传 width/height 或 scale");
+				const upName = await uploadImage(base, src, `agent-in-${Date.now()}.png`, signal);
+				const seed = Math.floor(Math.random() * 1e15);
+				const t0 = Date.now();
+				const sent = await jsonRequest(base, "/prompt", { prompt: upscaleWorkflow(u, upName, w, h, seed) }, signal);
+				if (!sent?.prompt_id) throw new Error(`提交失败: ${JSON.stringify(sent).slice(0, 300)}`);
+				const img = await waitHistoryNode(base, sent.prompt_id, "11", signal);
+				const q = new URLSearchParams({ filename: img.filename, subfolder: img.subfolder ?? "", type: "output" });
+				const res = await fetch(`${base}/view?${q}`, { signal });
+				if (!res.ok) throw new Error(`/view -> HTTP ${res.status}`);
+				const buf = Buffer.from(await res.arrayBuffer());
+				mkdirSync(OUT_DIR, { recursive: true });
+				const local = args.save ?? join(OUT_DIR, `upscaled-${Date.now()}.png`);
+				writeFileSync(local, buf);
+				const secs = (Date.now() - t0) / 1000;
+				return {
+					content: [
+						{ type: "text", text: `超分完成 ${sw || "?"}x${sh || "?"} → ${w}x${h}, ${secs.toFixed(1)}s, 颜色校正 ${args.color ?? u.color}, 网关 :${port}, seed ${seed}\n本地文件: ${local}` },
+						{ type: "image", data: buf.toString("base64"), mimeType: "image/png" },
+					],
+					details: { input: args.input, out: local, from: [sw, sh], to: [w, h], gateway: port, seconds: secs, color: args.color ?? u.color, seed, kb: Math.round(buf.length / 1024) },
+				};
+			} catch (err: any) {
+				return { content: [{ type: "text", text: `超分失败 (${cluster.host}:${port}): ${err?.message ?? err}` }], details: { error: String(err?.message ?? err), gateway: port }, isError: true };
+			} finally {
+				busy.delete(port);
+			}
+		},
+	});
+
 	pi.registerCommand("image-model", {
 		description: "选择/查看默认生图模型（无参数=选择列表, <key>=直接设, list/status）",
 		handler: async (args, ctx) => {
@@ -317,13 +431,14 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		const all = Object.values(cluster.models).flatMap((m) => m.ports);
-		Promise.all(all.map((p) => fetch(`http://${cluster.host}:${p}/system_stats`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false)))
+		const all = [...Object.values(cluster.models).flatMap((m) => m.ports), ...(cluster.upscale?.ports ?? [])];
+		const uniq = [...new Set(all)];
+		Promise.all(uniq.map((p) => fetch(`http://${cluster.host}:${p}/system_stats`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false)))
 			.then((ok) => {
 				const up = ok.filter(Boolean).length;
 				const tail = cfgWarn ? ` · ${cfgWarn}` : "";
-				ctx.ui.notify(`文生图: ${up}/${all.length} 网关在线 @ ${cluster.host}, 默认 ${cluster.defaultModel}（/image-model 可换）${tail}`,
-					up === all.length ? "info" : up ? "warning" : "error");
+				ctx.ui.notify(`文生图: ${up}/${uniq.length} 网关在线 @ ${cluster.host}, 默认 ${cluster.defaultModel}（/image-model 可换）${tail}`,
+					up === uniq.length ? "info" : up ? "warning" : "error");
 			});
 	});
 }
