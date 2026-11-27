@@ -1,0 +1,36 @@
+{
+  "host": "127.0.0.1",
+  "defaultModel": "flux",
+  "models": {
+    "flux": {
+      "label": "FLUX.1 schnell (fp8)",
+      "note": "4 步 6s; 通用最快",
+      "unet": "flux1-schnell-fp8.safetensors",
+      "te": "clip_l.safetensors",
+      "teType": "flux",
+      "vae": "ae.safetensors",
+      "sampler": "euler",
+      "scheduler": "simple",
+      "steps": 4,
+      "cfg": 1.0,
+      "loader": "plain",
+      "ports": [8200, 8201]
+    },
+    "qwen20b": {
+      "label": "Qwen-Image 20B (fp8mixed)",
+      "note": "20 步 59s; 复杂场景最强, 需要 ComfyUI-MultiGPU",
+      "unet": "qwen_image_fp8mixed.safetensors",
+      "te": "qwen_2.5_vl_7b_nvfp4.safetensors",
+      "teType": "qwen_image",
+      "vae": "qwen_image_vae.safetensors",
+      "sampler": "euler",
+      "scheduler": "simple",
+      "steps": 20,
+      "cfg": 4.0,
+      "loader": "distorch",
+      "expert": "cuda:0,11gb;cpu,*",
+      "donor": "cpu",
+      "ports": [8202]
+    }
+  }
+}

@@ -1,0 +1,139 @@
+# pi-local-image-gen
+
+把一台(或多台)跑着 **ComfyUI** 的机器接成 pi 的 `generate_image` 工具：生成的图片作为 image block 直接回到模型上下文里，模型能「看见」自己画的图；**用哪个模型由用户选**（`/image-model` 设默认，或调用时传 `model` 临时覆盖）。
+
+集群拓扑、模型、权重文件名、采样参数全部来自一个 JSON 配置文件，代码里没有硬编码。
+
+## 安装
+
+```bash
+pi install git:github.com/zenocode01/pi-local-image-gen
+```
+
+试用一次而不写入配置：
+
+```bash
+pi -e git:github.com/zenocode01/pi-local-image-gen
+```
+
+> 如果你之前手动放过同名的单文件扩展（`~/.pi/agent/extensions/local-image-gen.ts`），**装包前先删掉它**，否则 `generate_image` 会被注册两次。
+
+## 快速开始
+
+```
+/image-model            # 弹出选择列表
+/image-model qwen20b    # 直接设默认
+/image-model status     # 看配置来源 / 集群 / 每个模型占用哪些网关
+```
+
+然后正常提需求即可，例如「画一张新闻演播室，大屏上写『新闻播报』」。想临时换个模型就说「用 20B 那个再画一张」。
+
+## 服务端前置
+
+扩展只依赖 ComfyUI 的标准 HTTP API（`/prompt`、`/history/{id}`、`/view`）。要复现内置默认那套模型，服务端需要：
+
+1. **ComfyUI ≥ 0.46**，每张 GPU 起一个实例（每卡一实例是多卡机器上唯一有效的并行方式，见「故障排查」最后一条）：
+
+   ```bash
+   sudo ./deploy/make-services.sh 8 8200 /opt/comfyui 0.0.0.0
+   ```
+
+2. **权重**（走 ModelScope，不要用 hf-mirror，慢 27 倍）：
+
+   ```bash
+   ./deploy/weights-modelscope.sh /opt/comfyui/ComfyUI/models
+   ```
+
+3. **只有用 `loader: "distorch"` 的模型才需要** [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU)，且必须打 0.46 兼容补丁：
+
+   ```bash
+   git clone https://github.com/pollockjj/ComfyUI-MultiGPU /opt/comfyui/ComfyUI/custom_nodes/comfyui-multigpu
+   python3 ./deploy/patch-multigpu.py /opt/comfyui/ComfyUI/custom_nodes/comfyui-multigpu
+   ```
+
+   不打补丁时 DisTorch 节点会**静默失败**（提交后 `Prompt executed in 0.01 seconds`，显存毫无变化）。
+
+## 配置
+
+文件位置：`~/.pi/agent/pi-local-image-gen.json`（用环境变量 `PI_IMAGE_CLUSTER` 可指定别的路径）。
+
+**没有配置文件也能用**——扩展内置了一套默认集群。`/image-model` 会把选择结果写进这个文件。
+
+配置按字段合并到内置默认之上，所以只写你想改的部分就够：
+
+```json
+{
+  "host": "192.168.1.20",
+  "defaultModel": "flux",
+  "models": {
+    "flux": {
+      "label": "FLUX.1 schnell (fp8)",
+      "note": "4 步 6s; 通用最快",
+      "unet": "flux1-schnell-fp8.safetensors",
+      "te": "clip_l.safetensors",
+      "teType": "flux",
+      "vae": "ae.safetensors",
+      "sampler": "euler",
+      "scheduler": "simple",
+      "steps": 4,
+      "cfg": 1.0,
+      "loader": "plain",
+      "ports": [8200, 8201]
+    }
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `host` | ComfyUI 主机地址（同机就 `127.0.0.1`） |
+| `defaultModel` | 省略 `model` 参数时用的 key |
+| `models.<key>` | key 就是 `model` 参数的取值，也是 `/image-model` 列表里的选项 |
+| `label` / `note` | `note` 会进 tool description，**是模型替你做选择时读到的唯一依据**，写清取舍而不是只写「好」 |
+| `unet` / `te` / `vae` | 权重文件名，相对 ComfyUI 的 `models/` 子目录 |
+| `teType` | `CLIPLoader` 的 `type`，各模型不同，见下表 |
+| `sampler` / `scheduler` / `steps` / `cfg` | KSampler 参数 |
+| `shift` | 存在则插入 `ModelSamplingAuraFlow(shift)`，Z-Image 需要 `3.0`，Qwen 系不要 |
+| `loader` | `"plain"` 或 `"distorch"`（后者需 ComfyUI-MultiGPU） |
+| `expert` / `donor` | DisTorch 配额串与捐赠设备，如 `"cuda:0,11gb;cpu,*"` |
+| `ports` | 该模型可用的 ComfyUI 端口列表；每个端口同一时刻只跑一个请求，全忙会明确报「换 model」而不是排队死等 |
+
+**给不同模型分配不同实例（`ports` 不重叠）很重要**：同一实例在两套权重之间来回换入换出，20B 一次要 40 秒以上。
+
+## 节点参数差异（最容易踩的地方）
+
+同一套 workflow 换个模型就不出图或出废图，差异集中在四处：
+
+| | Z-Image-Turbo | Qwen-Image-2.1 Turbo | Qwen-Image 20B |
+|---|---|---|---|
+| `teType` | `lumina2` | `qwen_image` | `qwen_image` |
+| `ModelSamplingAuraFlow` | **必须** `shift=3.0` | 不要 | 不要 |
+| `sampler_name` | `res_multistep` | `euler` | `euler` |
+| `cfg` | `1.0` | `1.0` | `4.0` |
+| `steps` | `8` | `8` | `20` |
+
+Z-Image 的权威配置来自 ComfyUI 自带 blueprints（`Text to Image (Z-Image-Turbo).json`，注意它包在 subgraph 里，要展开 `definitions.subgraphs[0].nodes` 才是真实 `widgets_values`）。`shift` 漏掉会出构图散架的图，而不是报错。
+
+## 实测性能（8× RTX 3080 Ti 12GB，每卡一实例，1024²）
+
+| 模型 | 单实例 | 8 实例满载并发 |
+|---|---|---|
+| Z-Image-Turbo bf16 + fp4 TE | 8.5 s | 8.9–9.3 s |
+| Qwen-Image-2.1 Turbo int8 | 13.5 s | 13.5–13.6 s |
+| Qwen-Image 20B fp8 + DisTorch（20 步） | 58.6 s | 59.5–59.8 s |
+
+稳态并行吞吐 ≈ **0.69 张/秒**（4×Z + 3×Turbo + 1×20B）。
+
+## 故障排查
+
+- **DisTorch 提交后 0.01 秒返回、显存不变** → 没打兼容补丁，见上。
+- **测速拿到 0.01–0.5 秒的假数据** → ComfyUI 按 prompt 文本 + seed + 图结构做缓存，重复测速必须换 seed。
+- **跑完再查 `nvidia-smi` 显存回落** → `eject_models: false` 之外，用 `true` 时权重会卸载；要测真实分布得在运行期间另起进程采样。
+- **第一轮特别慢** → 含权重加载（20 GB 模型首轮 40–90 s），性能结论只用第二轮之后。
+- **服务器到 GitHub 不通** → 本机下载 `https://codeload.github.com/<owner>/<repo>/zip/refs/heads/main` 再 `scp` 过去解压到 `custom_nodes/`。
+- **ModelScope 下载全 FAIL** → 部分仓库路径带 `split_files/` 前缀，且只有 `master` 分支有文件（`main` 返回 0 个文件）；`curl` 必须 `-L`。
+- **`--cuda-device 0,1` 并不会把权重摊到两张卡** → ComfyUI 的溢出走系统内存（实测第二卡只占 263 MiB）。官方 `SelectModelDevice`/`SelectCLIPDevice`/`SelectVAEDevice` 节点能把**不同组件**分到不同卡，但对 6–7B 规模实测更慢（9.28 s vs 8.56 s）。多卡在这种机器上的正确用法是**多实例并发**。
+
+## License
+
+MIT

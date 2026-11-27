@@ -1,0 +1,28 @@
+{
+  "name": "pi-local-image-gen",
+  "version": "1.0.0",
+  "description": "pi 扩展：把本地 ComfyUI 集群接成 generate_image 工具，多模型可选（/image-model 切换默认）",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "comfyui",
+    "image-generation",
+    "z-image",
+    "qwen-image"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/local-image-gen.ts"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "check": "node --experimental-strip-types --check extensions/local-image-gen.ts"
+  }
+}
