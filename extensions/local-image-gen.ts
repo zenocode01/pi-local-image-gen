@@ -59,7 +59,8 @@ type EditSpec = {
 	vae: string;
 	ports: number[];
 	sigmas: string; // ManualSigmas: 9 段 sigma, 即工作流标题里的「9步」
-	longest: number; // 送入 DiT 的长边(超它会语义漂移)
+	longest: number; // 自适应长边的上限。太小会把裁剪框压缩生成再放大回贴, 尺度失配会在遮罩边界留下可见接缝
+	autoLongest?: boolean; // 默认 true: 按裁剪框实际尺寸定长边; 显式传 args.longest 则强制固定值
 	grow: number; // GH_MaskCropV2 遮罩框外扩系数
 	loras: Record<string, { name: string; strength: number; note: string }>;
 };
@@ -132,7 +133,7 @@ const DEFAULT_CLUSTER: Cluster = {
 		vae: "qwen_image_2.1_vae_bf16.safetensors",
 		ports: [8192, 8193, 8194],
 		sigmas: "1.0, 0.978453, 0.954180, 0.926626, 0.895080, 0.845148, 0.704534, 0.414568, 0.150000, 0",
-		longest: 1024,
+		longest: 1536, // 自适应上限: 12GB 卡上 turbo int8 能稳当跑的量级
 		grow: 1.2,
 		loras: {
 			remove: { name: "Qwen-功能2.1/Qwen2.1_万物移除Remove_GH.safetensors", strength: 1.0, note: "移除遮罩区域的物体/人物并补全背景" },
@@ -565,7 +566,7 @@ export default function (pi: ExtensionAPI) {
 			rect: Type.Optional(Type.String({ description: "矩形区域 \"x,y,w,h\"，0~1 归一化，例 \"0.25,0.25,0.5,0.5\"" })),
 			pad: Type.Optional(Type.String({ description: "op=outpaint 时的四边扩展像素 \"左,右,上,下\"，默认 \"256,256,256,256\"" })),
 			strength: Type.Optional(Type.Number({ description: "覆盖 LoRA 强度（省略则用各功能预设值）" })),
-			longest: Type.Optional(Type.Number({ description: "覆盖送入模型的长边, 默认 1024（超它会语义漂移）" })),
+			longest: Type.Optional(Type.Number({ description: "覆盖送入模型的长边。默认自适应(按裁剪框实际尺寸, 上限 1536)——自适应比固定 1024 重要, 否则遮罩边界会留下可见接缝" })),
 			negative: Type.Optional(Type.String({ description: "负向提示词, 可留空" })),
 			seed: Type.Optional(Type.Number({ description: "随机种子, 省略则随机" })),
 			save: Type.Optional(Type.String({ description: "保存路径（可选）" })),
@@ -582,8 +583,7 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				return { content: [{ type: "text", text: `读不到输入图片: ${args.input}` }], details: { error: "bad_input" }, isError: true };
 			}
-			const [srcW, srcH] = imageSize(src);
-			if (!srcW || !srcH) return { content: [{ type: "text", text: `无法解析图片尺寸(支持 PNG/JPEG): ${args.input}` }], details: { error: "bad_size" }, isError: true };
+			const [srcW, srcH] = imageSize(src);			if (!srcW || !srcH) return { content: [{ type: "text", text: `无法解析图片尺寸(支持 PNG/JPEG): ${args.input}` }], details: { error: "bad_size" }, isError: true };
 
 			let rectPx: [number, number, number, number] | undefined;
 			if (args.rect) {
@@ -608,8 +608,16 @@ export default function (pi: ExtensionAPI) {
 				let upMask: string | undefined;
 				if (args.mask) upMask = await uploadImage(base, readFileSync(args.mask), `agent-mask-${stamp}.png`, signal);
 				const seed = args.seed ?? Math.floor(Math.random() * 1e15);
+				// 长边自适应: 让生成尺度跟裁剪框尺度对齐。实测 1024 时在遮罩边界留下可见接缝,
+				// 换成裁剪框实际长边(此例 1536) 后接缝消失, 因为回贴不再需要上采样
+				const autoLongest = e.autoLongest !== false && args.longest === undefined;
+				let longest = args.longest ?? e.longest;
+				if (autoLongest) {
+					const cropLong = rectPx ? Math.max(rectPx[2], rectPx[3]) * e.grow : padPx ? Math.max(srcW, srcH) + Math.max(padPx[0] + padPx[1], padPx[2] + padPx[3]) : Math.max(srcW, srcH);
+					longest = Math.max(768, Math.min(e.longest, Math.round(cropLong / 8) * 8));
+				}
 				const t0 = Date.now();
-				const graph = editWorkflow({ ...e, longest: args.longest ?? e.longest }, {
+				const graph = editWorkflow({ ...e, longest }, {
 					image: upName, mask: upMask, rectPx, padPx, srcW, srcH,
 					lora: { name: lora.name, strength: args.strength ?? lora.strength },
 					prompt: args.prompt, negative: args.negative ?? "", seed,
@@ -629,10 +637,10 @@ export default function (pi: ExtensionAPI) {
 				const region = upMask ? `遮罩图 ${args.mask}` : rectPx ? `矩形 ${rectPx.join(",")}px` : "整图";
 				return {
 					content: [
-						{ type: "text", text: `编辑完成(${op}) ${srcW}x${srcH} → ${ow || "?"}x${oh || "?"}, ${secs.toFixed(1)}s, 强度 ${args.strength ?? lora.strength}, 区域=${region}, 网关 :${port}, seed ${seed}\n本地文件: ${local}` },
+						{ type: "text", text: `编辑完成(${op}) ${srcW}x${srcH} → ${ow || "?"}x${oh || "?"}, ${secs.toFixed(1)}s, 生成尺度长边 ${longest}${autoLongest ? "(自适应)" : "(指定)"}, 强度 ${args.strength ?? lora.strength}, 区域=${region}, 网关 :${port}, seed ${seed}\n本地文件: ${local}` },
 						{ type: "image", data: buf.toString("base64"), mimeType: "image/png" },
 					],
-					details: { op, lora: lora.name, strength: args.strength ?? lora.strength, input: args.input, out: local, from: [srcW, srcH], to: [ow, oh], region: upMask ?? rectPx ?? "full", gateway: port, seconds: secs, seed, kb: Math.round(buf.length / 1024) },
+					details: { op, lora: lora.name, strength: args.strength ?? lora.strength, longest, input: args.input, out: local, from: [srcW, srcH], to: [ow, oh], region: upMask ?? rectPx ?? "full", gateway: port, seconds: secs, seed, kb: Math.round(buf.length / 1024) },
 				};
 			} catch (err: any) {
 				return { content: [{ type: "text", text: `图片编辑失败 (${op} @${cluster.host}:${port}): ${err?.message ?? err}` }], details: { error: String(err?.message ?? err), gateway: port, op }, isError: true };

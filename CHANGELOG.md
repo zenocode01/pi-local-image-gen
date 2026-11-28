@@ -11,6 +11,7 @@
 - 不需要装 `ComfyUI-Easy-Use` / `Comfyroll` / `ComfyUI_LayerStyle`：那三个包对应的节点都有原生或已装等价（`Display Any (rgthree)` / `StringConcatenate` / `EmptyImage`）。
 - 新增 `tools/adapt-goohai-workflow.cjs`（把孤海整合工作流适配到本机集群：路径分隔符、TE 换 w4a8 档、节点类替换）与 `tools/analyze-workflow.cjs`（按 `links` 数组重建连通性）。
 - 修正 `loadCluster()` 漏合并 `edit` 段：只要本地存在配置文件（哪怕只存了 `defaultModel`），`edit_image` 就会误报「未配置 edit」。现 `edit` 与 `upscale` 同样按字段合并，且 `loras` 按 op 深一层合并（只写一个 op 不会丢掉内置的其余功能）。
+- `edit_image` 的生成长边改为**自适应**（按裁剪框实际尺寸，上限 `edit.longest`=1536）：固定 1024 时遮罩边界会留下可见接缝——1536 宽的裁剪框被压到 1024 尺度生成、回贴时要上采样，尺度失配就露痕迹；换成裁剪框实际长边后接缝消失。`autoLongest: false` 可关掉，`longest` 参数可强制指定。
 
 ## 1.1.0 - 2026-11-27
 
