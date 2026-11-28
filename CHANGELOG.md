@@ -10,6 +10,7 @@
 - 服务端新增前置：`Goohaitools-comfyui` + `rgthree-comfy`（两者都不需要除 cv2 以外的 pip 依赖）、`opencv-python-headless`（三个 GH 节点都 import cv2）、以及 3 个功能 LoRA 放到 `models/loras/Qwen-功能2.1/`。
 - 不需要装 `ComfyUI-Easy-Use` / `Comfyroll` / `ComfyUI_LayerStyle`：那三个包对应的节点都有原生或已装等价（`Display Any (rgthree)` / `StringConcatenate` / `EmptyImage`）。
 - 新增 `tools/adapt-goohai-workflow.cjs`（把孤海整合工作流适配到本机集群：路径分隔符、TE 换 w4a8 档、节点类替换）与 `tools/analyze-workflow.cjs`（按 `links` 数组重建连通性）。
+- 修正 `loadCluster()` 漏合并 `edit` 段：只要本地存在配置文件（哪怕只存了 `defaultModel`），`edit_image` 就会误报「未配置 edit」。现 `edit` 与 `upscale` 同样按字段合并，且 `loras` 按 op 深一层合并（只写一个 op 不会丢掉内置的其余功能）。
 
 ## 1.1.0 - 2026-11-27
 

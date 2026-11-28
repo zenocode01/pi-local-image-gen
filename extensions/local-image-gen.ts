@@ -180,6 +180,14 @@ function loadCluster() {
 			defaultModel: raw?.defaultModel && models[raw.defaultModel] ? raw.defaultModel : DEFAULT_CLUSTER.defaultModel,
 			models,
 			upscale: raw?.upscale ? { ...(DEFAULT_CLUSTER.upscale as UpscaleSpec), ...raw.upscale } : DEFAULT_CLUSTER.upscale,
+			// loras 要单独深一层合并: 用户只写一两个 op 时不应丢掉内置的其余功能 LoRA
+			edit: raw?.edit
+				? {
+						...(DEFAULT_CLUSTER.edit as EditSpec),
+						...raw.edit,
+						loras: { ...(DEFAULT_CLUSTER.edit as EditSpec).loras, ...(raw.edit.loras ?? {}) },
+					}
+				: DEFAULT_CLUSTER.edit,
 		};
 		cfgFile = p;
 	} catch (err: any) {
