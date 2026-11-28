@@ -34,7 +34,13 @@ type ModelSpec = {
 	ports: number[];
 };
 
-type Cluster = { host: string; defaultModel: string; models: Record<string, ModelSpec>; upscale?: UpscaleSpec };
+type Cluster = {
+	host: string;
+	defaultModel: string;
+	models: Record<string, ModelSpec>;
+	upscale?: UpscaleSpec;
+	edit?: EditSpec;
+};
 
 type UpscaleSpec = {
 	unet: string;
@@ -43,6 +49,19 @@ type UpscaleSpec = {
 	color: string; // lab | wavelet | adain | none
 	tile: number;
 	overlap: number;
+};
+
+// 局部编辑/扩图: 孤海(Goohai) GH_* 节点 + 功能 LoRA, 对应「Qwen2.1-Turbo 整合」工作流的三条分支
+type EditSpec = {
+	unet: string;
+	te: string;
+	teType: string;
+	vae: string;
+	ports: number[];
+	sigmas: string; // ManualSigmas: 9 段 sigma, 即工作流标题里的「9步」
+	longest: number; // 送入 DiT 的长边(超它会语义漂移)
+	grow: number; // GH_MaskCropV2 遮罩框外扩系数
+	loras: Record<string, { name: string; strength: number; note: string }>;
 };
 
 // 内置默认: work-03, 8×RTX 3080 Ti 12GB, 每卡一个 ComfyUI 实例
@@ -103,6 +122,23 @@ const DEFAULT_CLUSTER: Cluster = {
 		color: "lab",
 		tile: 512,
 		overlap: 128,
+	},
+	edit: {
+		// unet/te/vae 与 models.qwen 用完全相同的路径字符串, 这样编辑任务能直接复用已在显存里的权重,
+		// 不会因「同一文件不同路径名」被 ComfyUI 当成两个模型而反复换入换出
+		unet: "qwen_image_2.1_turbo_int8_convrot.safetensors",
+		te: "qwen3vl_8b_w4a8.safetensors",
+		teType: "qwen_image",
+		vae: "qwen_image_2.1_vae_bf16.safetensors",
+		ports: [8192, 8193, 8194],
+		sigmas: "1.0, 0.978453, 0.954180, 0.926626, 0.895080, 0.845148, 0.704534, 0.414568, 0.150000, 0",
+		longest: 1024,
+		grow: 1.2,
+		loras: {
+			remove: { name: "Qwen-功能2.1/Qwen2.1_万物移除Remove_GH.safetensors", strength: 1.0, note: "移除遮罩区域的物体/人物并补全背景" },
+			consistency: { name: "Qwen-功能2.1/Qwen2.1 一致性无偏移_GH_V1.0.safetensors", strength: 0.48, note: "遮罩区域内换物/换装, 保持光照色温与原图一致" },
+			outpaint: { name: "Qwen-功能2.1/Qwen2.1_扩图_GH_3750.safetensors", strength: 0.7, note: "向画外扩展场景(用 pad 指定四边扩展量)" },
+		},
 	},
 };
 
@@ -257,6 +293,117 @@ function upscaleWorkflow(u: UpscaleSpec, image: string, w: number, h: number, se
 	};
 }
 
+// 本地读图片宽高(PNG/JPEG), 用于将归一化 rect 换算成像素; 解析不了返回 [0,0]
+function imageSize(buf: Buffer): [number, number] {
+	if (buf.slice(1, 4).toString() === "PNG") return [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+	if (buf[0] === 0xff && buf[1] === 0xd8) {
+		let p = 2;
+		while (p + 9 < buf.length) {
+			if (buf[p] !== 0xff) { p++; continue; }
+			const m = buf[p + 1];
+			if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc)
+				return [buf.readUInt16BE(p + 7), buf.readUInt16BE(p + 5)]; // SOF: 高在+5, 宽在+7
+			p += 2 + buf.readUInt16BE(p + 2);
+		}
+	}
+	return [0, 0];
+}
+
+const parseQuad = (s: string | undefined): number[] | null => {
+	if (!s) return null;
+	const n = s.split(/[,\s]+/).map((v) => Number(v)).filter((v) => Number.isFinite(v));
+	return n.length === 4 ? n : null;
+};
+
+type EditOpts = {
+	image: string; // 已上传到 ComfyUI input 的文件名
+	mask?: string; // 可选: 上传的遮罩图(白=要改, 黑=保护)
+	rectPx?: [number, number, number, number]; // 像素 x,y,w,h
+	padPx?: [number, number, number, number]; // 扩图: 左,右,上,下 像素
+	srcW: number;
+	srcH: number;
+	lora: { name: string; strength: number };
+	prompt: string;
+	negative: string;
+	seed: number;
+};
+
+// 对应孤海整合流的三条分支, 参数全部取自该工作流实测值(不猜):
+// 裁剪回贴: GH_MaskCropV2 -> 图像缩放V2_孤海 -> TextEncodeQwenImage21GH -> BasicGuider
+//   -> SamplerCustomAdvanced(ManualSigmas 9段 + euler) -> VAEDecode -> GH_CropRestore
+// 扩图: 孤海外补画板可视化 同链但不经裁剪回贴
+function editWorkflow(e: EditSpec, o: EditOpts) {
+	const g: Record<string, any> = {};
+	g["1"] = { class_type: "LoadImage", inputs: { image: o.image } };
+
+	let maskRef: any;
+	if (o.mask) {
+		g["2"] = { class_type: "LoadImageMask", inputs: { image: o.mask, channel: "red" } };
+		maskRef = ["2", 0];
+	} else if (o.rectPx) {
+		g["2"] = { class_type: "SolidMask", inputs: { value: 1.0, width: o.rectPx[2], height: o.rectPx[3] } };
+		g["3"] = { class_type: "SolidMask", inputs: { value: 0.0, width: o.srcW, height: o.srcH } };
+		g["4"] = { class_type: "MaskComposite", inputs: { destination: ["3", 0], source: ["2", 0], x: o.rectPx[0], y: o.rectPx[1], operation: "add" } };
+		maskRef = ["4", 0];
+	} else {
+		g["2"] = { class_type: "GetImageSize", inputs: { image: ["1", 0] } };
+		g["3"] = { class_type: "SolidMask", inputs: { value: 1.0, width: ["2", 0], height: ["2", 1] } };
+		maskRef = ["3", 0];
+	}
+
+	// 输出 0=接缝(SEAM) 1=裁剪图像 2=裁剪遮罩
+	const cropped = !o.padPx;
+	let imgRef: any, m2Ref: any, seamRef: any;
+	if (cropped) {
+		g["10"] = { class_type: "GH_MaskCropV2", inputs: {
+			图像: ["1", 0], 遮罩: maskRef, 遮罩填充: true,
+			扩展系数上: e.grow, 扩展系数下: e.grow, 扩展系数左: e.grow, 扩展系数右: e.grow,
+			输出尺寸: "原像素", 自定义宽: e.longest, 自定义高: e.longest, 倍数取整: 8 } };
+		imgRef = ["10", 1]; m2Ref = ["10", 2]; seamRef = ["10", 0];
+	} else {
+		// 外补画板可视化 输出 0=图像 1=遮罩(白=新区域) 2=外补是否存在
+		g["10"] = { class_type: "孤海外补画板可视化", inputs: {
+			图像: ["1", 0], 单位: "像素",
+			左: o.padPx[0], 右: o.padPx[1], 上: o.padPx[2], 下: o.padPx[3],
+			最大输出长边: e.longest, 整除数: 8, 外补颜色: "#000000" } };
+		imgRef = ["10", 0]; m2Ref = ["10", 1];
+	}
+
+	// 统一缩放到 DiT 熟悉的尺度, 输出 0=图像 1=宽 2=高 3=遮罩
+	g["11"] = { class_type: "图像缩放V2_孤海", inputs: {
+		宽度: e.longest, 高度: e.longest, 缩放方法: "按长边等比例", 将边缩放到: e.longest,
+		缩放插值: "Lanczos", 缩放模式: "填充_边缘像素", 固定方向: "居中", 执行条件: "总是",
+		填充颜色: "#000000", 整除数: 8, 图像: imgRef, 遮罩: m2Ref } };
+
+	g["20"] = { class_type: "CLIPLoader", inputs: { clip_name: e.te, type: e.teType, device: "default" } };
+	g["21"] = { class_type: "VAELoader", inputs: { vae_name: e.vae } };
+	g["22"] = { class_type: "UNETLoader", inputs: { unet_name: e.unet, weight_dtype: "default" } };
+	g["23"] = { class_type: "LoraLoaderModelOnly", inputs: { model: ["22", 0], lora_name: o.lora.name, strength_model: o.lora.strength } };
+
+	// image_01.. 是该节点实现 <image1>/<image2> 多参考图的入口; mask 为白=修改 黑=保护
+	g["24"] = { class_type: "TextEncodeQwenImage21GH", inputs: {
+		clip: ["20", 0], prompt: o.prompt, negative_prompt: o.negative,
+		latent_width: ["11", 1], latent_height: ["11", 2], mode: "填充", ref_image_size: "自动",
+		vae: ["21", 0], mask: ["11", 3], image_01: ["11", 0] } };
+
+	g["25"] = { class_type: "BasicGuider", inputs: { model: ["23", 0], conditioning: ["24", 0] } };
+	g["26"] = { class_type: "RandomNoise", inputs: { noise_seed: o.seed } };
+	g["27"] = { class_type: "KSamplerSelect", inputs: { sampler_name: "euler" } };
+	g["28"] = { class_type: "ManualSigmas", inputs: { sigmas: e.sigmas } };
+	g["29"] = { class_type: "SamplerCustomAdvanced", inputs: {
+		noise: ["26", 0], guider: ["25", 0], sampler: ["27", 0], sigmas: ["28", 0], latent_image: ["24", 2] } };
+	g["30"] = { class_type: "VAEDecode", inputs: { samples: ["29", 0], vae: ["21", 0] } };
+
+	let finalRef: any = ["30", 0];
+	if (cropped) {
+		// 回贴到原图: 遮罩边界会自动羽化, 不会留硬边
+		g["31"] = { class_type: "GH_CropRestore", inputs: { 接缝: seamRef, 裁剪图像: ["30", 0], 遮罩扩展百分比: 4, 遮罩羽化百分比: 5 } };
+		finalRef = ["31", 0];
+	}
+	g["32"] = { class_type: "SaveImage", inputs: { images: finalRef, filename_prefix: "agent/edit" } };
+	return g;
+}
+
 async function uploadImage(base: string, buf: Buffer, name: string, signal?: AbortSignal) {
 	const fd = new FormData();
 	fd.append("image", new Blob([buf]), name);
@@ -394,6 +541,99 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.registerTool({
+		name: "edit_image",
+		label: "Edit image",
+		description:
+			"用 Qwen-Image-2.1 Turbo + 孤海功能 LoRA 对已有图片做局部编辑/移除/扩图（GH 裁剪→重绘→回贴，边界自动羽化）。\n" +
+			"op: " + Object.entries(cluster.edit?.loras ?? {}).map(([k, v]) => `${k}(${v.note})`).join("; ") + "。\n" +
+			"区域三选一: mask=本地黑白遮罩图(白=要改, 黑=保护) / rect=\"x,y,w,h\" 归一化 0-1 的矩形 / 两者都不给则整图。" +
+			"op=outpaint 时用 pad=\"左,右,上,下\" 指定四边扩展像素。实测整链约 25s。",
+		parameters: Type.Object({
+			input: Type.String({ description: "本地图片路径" }),
+			prompt: Type.String({ description: "编辑指令（如“移除画面中的船，补全海面”戒“把这块区域换成…”）" }),
+			op: Type.Optional(Type.String({ description: `功能: ${Object.keys(cluster.edit?.loras ?? {}).join(" | ")}，默认 remove` })),
+			mask: Type.Optional(Type.String({ description: "本地遮罩图路径（白=要修改, 黑=保护）" })),
+			rect: Type.Optional(Type.String({ description: "矩形区域 \"x,y,w,h\"，0~1 归一化，例 \"0.25,0.25,0.5,0.5\"" })),
+			pad: Type.Optional(Type.String({ description: "op=outpaint 时的四边扩展像素 \"左,右,上,下\"，默认 \"256,256,256,256\"" })),
+			strength: Type.Optional(Type.Number({ description: "覆盖 LoRA 强度（省略则用各功能预设值）" })),
+			longest: Type.Optional(Type.Number({ description: "覆盖送入模型的长边, 默认 1024（超它会语义漂移）" })),
+			negative: Type.Optional(Type.String({ description: "负向提示词, 可留空" })),
+			seed: Type.Optional(Type.Number({ description: "随机种子, 省略则随机" })),
+			save: Type.Optional(Type.String({ description: "保存路径（可选）" })),
+		}),
+		async execute(_id, args, signal) {
+			const e = cluster.edit;
+			if (!e) return { content: [{ type: "text", text: "未配置 edit(GH 节点+功能 LoRA)。在配置文件里加 edit 段。" }], details: { error: "no_edit" }, isError: true };
+			const op = (args.op ?? "remove").trim().toLowerCase();
+			const lora = e.loras[op];
+			if (!lora) return { content: [{ type: "text", text: `未知功能 "${op}"。可选: ${Object.keys(e.loras).join(" | ")}` }], details: { error: "bad_op" }, isError: true };
+			let src: Buffer;
+			try {
+				src = readFileSync(args.input);
+			} catch {
+				return { content: [{ type: "text", text: `读不到输入图片: ${args.input}` }], details: { error: "bad_input" }, isError: true };
+			}
+			const [srcW, srcH] = imageSize(src);
+			if (!srcW || !srcH) return { content: [{ type: "text", text: `无法解析图片尺寸(支持 PNG/JPEG): ${args.input}` }], details: { error: "bad_size" }, isError: true };
+
+			let rectPx: [number, number, number, number] | undefined;
+			if (args.rect) {
+				const q = parseQuad(args.rect);
+				if (!q) return { content: [{ type: "text", text: 'rect 需要四个数, 如 "0.25,0.25,0.5,0.5"' }], details: { error: "bad_rect" }, isError: true };
+				const [x, y, w, h] = q;
+				const px = [Math.round(Math.min(1, Math.max(0, x)) * srcW), Math.round(Math.min(1, Math.max(0, y)) * srcH)];
+				const pw = Math.max(8, Math.round(Math.min(1, Math.max(0, w)) * srcW));
+				const ph = Math.max(8, Math.round(Math.min(1, Math.max(0, h)) * srcH));
+				rectPx = [Math.min(px[0], srcW - pw), Math.min(px[1], srcH - ph), pw, ph];
+			}
+			let padPx: [number, number, number, number] | undefined;
+			if (op === "outpaint") padPx = (parseQuad(args.pad) ?? [256, 256, 256, 256]) as [number, number, number, number];
+
+			const port = pickPort(e);
+			if (port === null) return { content: [{ type: "text", text: `编辑用的 ${e.ports.length} 个实例都在忙, 稍后重试。` }], details: { error: "all_busy" }, isError: true };
+			busy.add(port);
+			const base = `http://${cluster.host}:${port}`;
+			try {
+				const stamp = Date.now();
+				const upName = await uploadImage(base, src, `agent-in-${stamp}.png`, signal);
+				let upMask: string | undefined;
+				if (args.mask) upMask = await uploadImage(base, readFileSync(args.mask), `agent-mask-${stamp}.png`, signal);
+				const seed = args.seed ?? Math.floor(Math.random() * 1e15);
+				const t0 = Date.now();
+				const graph = editWorkflow({ ...e, longest: args.longest ?? e.longest }, {
+					image: upName, mask: upMask, rectPx, padPx, srcW, srcH,
+					lora: { name: lora.name, strength: args.strength ?? lora.strength },
+					prompt: args.prompt, negative: args.negative ?? "", seed,
+				});
+				const sent = await jsonRequest(base, "/prompt", { prompt: graph, client_id: "pi-edit" }, signal);
+				if (!sent?.prompt_id) throw new Error(`提交失败: ${JSON.stringify(sent).slice(0, 400)}`);
+				const img = await waitHistoryNode(base, sent.prompt_id, "32", signal);
+				const q = new URLSearchParams({ filename: img.filename, subfolder: img.subfolder ?? "", type: "output" });
+				const res = await fetch(`${base}/view?${q}`, { signal });
+				if (!res.ok) throw new Error(`/view -> HTTP ${res.status}`);
+				const buf = Buffer.from(await res.arrayBuffer());
+				mkdirSync(OUT_DIR, { recursive: true });
+				const local = args.save ?? join(OUT_DIR, `edit-${op}-${Date.now()}.png`);
+				writeFileSync(local, buf);
+				const secs = (Date.now() - t0) / 1000;
+				const [ow, oh] = imageSize(buf);
+				const region = upMask ? `遮罩图 ${args.mask}` : rectPx ? `矩形 ${rectPx.join(",")}px` : "整图";
+				return {
+					content: [
+						{ type: "text", text: `编辑完成(${op}) ${srcW}x${srcH} → ${ow || "?"}x${oh || "?"}, ${secs.toFixed(1)}s, 强度 ${args.strength ?? lora.strength}, 区域=${region}, 网关 :${port}, seed ${seed}\n本地文件: ${local}` },
+						{ type: "image", data: buf.toString("base64"), mimeType: "image/png" },
+					],
+					details: { op, lora: lora.name, strength: args.strength ?? lora.strength, input: args.input, out: local, from: [srcW, srcH], to: [ow, oh], region: upMask ?? rectPx ?? "full", gateway: port, seconds: secs, seed, kb: Math.round(buf.length / 1024) },
+				};
+			} catch (err: any) {
+				return { content: [{ type: "text", text: `图片编辑失败 (${op} @${cluster.host}:${port}): ${err?.message ?? err}` }], details: { error: String(err?.message ?? err), gateway: port, op }, isError: true };
+			} finally {
+				busy.delete(port);
+			}
+		},
+	});
+
 	pi.registerCommand("image-model", {
 		description: "选择/查看默认生图模型（无参数=选择列表, <key>=直接设, list/status）",
 		handler: async (args, ctx) => {
@@ -431,7 +671,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		const all = [...Object.values(cluster.models).flatMap((m) => m.ports), ...(cluster.upscale?.ports ?? [])];
+		const all = [...Object.values(cluster.models).flatMap((m) => m.ports), ...(cluster.upscale?.ports ?? []), ...(cluster.edit?.ports ?? [])];
 		const uniq = [...new Set(all)];
 		Promise.all(uniq.map((p) => fetch(`http://${cluster.host}:${p}/system_stats`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false)))
 			.then((ok) => {

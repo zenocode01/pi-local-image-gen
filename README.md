@@ -30,6 +30,8 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 
 然后正常提需求即可，例如「画一张新闻演播室，大屏上写『新闻播报』」。想临时换个模型就说「用 20B 那个再画一张」。
 
+另外两个工具会自动被选中：「把这张图里那艘船去掉，其他不变」走 `edit_image`（可以给遮罩图，也可以只给个矩形区域）；「放到 4K」走 `upscale_image`（比直接提高生成分辨率又快又好）。
+
 ## 服务端前置
 
 扩展只依赖 ComfyUI 的标准 HTTP API（`/prompt`、`/history/{id}`、`/view`）。要复现内置默认那套模型，服务端需要：
@@ -56,6 +58,21 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
    不打补丁时 DisTorch 节点会**静默失败**（提交后 `Prompt executed in 0.01 seconds`，显存毫无变化）。
 
 4. **只有用 `upscale_image` 才需要** SeedVR2 权重，已在 `weights-modelscope.sh` 清单里。ComfyUI 0.46 自带 SeedVR2 节点，不需要任何扩展；workflow 对应官方模板 `utility_seedvr2_7b_int8_upscale_image.json`（参数以 `/object_info` 为准，关键：`steps=1`、`cfg=1`、encode/decode 走 Tiled）。
+
+5. **只有用 `edit_image` 才需要** 孤海工具箱 + rgthree + 功能 LoRA：
+
+   ```bash
+   git clone --depth 1 https://github.com/goohai/Goohaitools-comfyui /opt/comfyui/ComfyUI/custom_nodes/Goohaitools-comfyui
+   git clone --depth 1 https://github.com/rgthree/rgthree-comfy     /opt/comfyui/ComfyUI/custom_nodes/rgthree-comfy
+   pip install opencv-python-headless     # 三个 GH 节点都 import cv2
+   # 功能 LoRA（作者官方 HF 仓库，文件名要跟 edit.loras 里的 name 完全一致）
+   #   https://huggingface.co/GooHAI/Qwen-image-2.1_loras
+   #   放到 models/loras/Qwen-功能2.1/
+   ```
+
+   `Goohaitools-comfyui` 的加载器对每个节点文件有 `try/except`，所以它 `requirements.txt` 里的 `mediapipe`/`dlib` 不装也不会拖垮整包（只会跳过人脸相关节点）；但 **cv2 必须装**，否则 `GH_MaskCropV2`/`GH_CropRestore`/`TextEncodeQwenImage21GH` 三个核心节点全部缺席。启动日志里看到 `[GoohaiTools] 100 nodes loaded` 才算装成。
+
+   注意 `Label (rgthree)`、`Fast Groups Bypasser (rgthree)`、`Note` 是**纯前端节点**，后端 `/object_info` 里查不到属正常，不要当成缺失节点去装包。
 
 ## 配置
 
@@ -100,6 +117,7 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 | `shift` | 存在则插入 `ModelSamplingAuraFlow(shift)`，Z-Image 需要 `3.0`，Qwen 系不要 |
 | `loader` | `"plain"` 或 `"distorch"`（后者需 ComfyUI-MultiGPU） |
 | `upscale` | SeedVR2 超分配置：`unet` / `vae` / `ports` / `color`(`lab`\|`wavelet`\|`adain`\|`none`) / `tile` / `overlap`。与生图模型共用 `ports` 时，同一时刻只会有一个任务在跑（锁按网关而非按模型） |
+| `edit` | 局部编辑/扩图配置：`unet`/`te`/`teType`/`vae`/`ports`/`sigmas`(`ManualSigmas` 9 段)/`longest`(送进 DiT 的长边, 超它会语义漂移)/`grow`(遮罩框外扩系数)/`loras.<op>`(`name`+`strength`+`note`)。**`unet`/`te`/`vae` 要与 `models.qwen` 用完全相同的路径字符串**，否则同一份文件会被当成两个模型反复换入换出 |
 | `expert` / `donor` | DisTorch 配额串与捐赠设备，如 `"cuda:0,11gb;cpu,*"` |
 | `ports` | 该模型可用的 ComfyUI 端口列表；每个端口同一时刻只跑一个请求，全忙会明确报「换 model」而不是排队死等 |
 

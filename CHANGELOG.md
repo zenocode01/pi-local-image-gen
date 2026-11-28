@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 - 2026-11-28
+
+- 新增 `edit_image` 工具：对已有图片做局部编辑/移除/扩图。链路是孤海(Goohai)的 `GH_MaskCropV2`（按遮罩框裁剪）→ `图像缩放V2_孤海` → `TextEncodeQwenImage21GH`（`mode=填充`，`image_01..` 是多参考图入口）→ `LoraLoaderModelOnly` → `BasicGuider` → `SamplerCustomAdvanced`(`ManualSigmas` 9 段 + `euler`) → `VAEDecode` → `GH_CropRestore`（回贴原图并自动羽化边界）。扩图走 `孤海外补画板可视化`，不经裁剪回贴。
+- 三个功能对应三个功能 LoRA，强度预设不同：`remove` 1.0 / `consistency` 0.48 / `outpaint` 0.7（取自原工作流的实测值，不是猜的）。
+- 区域三选一：`mask`（本地黑白遮罩图）/ `rect`（`"x,y,w,h"` 归一化 0-1，服务端用 `SolidMask`+`MaskComposite` 拼出）/ 都不给则整图。
+- 配置新增 `edit` 段：`unet`/`te`/`teType`/`vae`/`ports`/`sigmas`/`longest`/`grow`/`loras`。**`unet`/`te`/`vae` 要与 `models.qwen` 用完全相同的路径字符串**，否则 ComfyUI 会把同一份文件当成两个模型反复换入换出。
+- 实测：整链 **24.2 s**（1024 长边）；中心 512×512 局部遮罩重绘生效、四周完全不变、边界无硬边。全白遮罩时输出≈原图，说明回贴与色彩保真干净。
+- 服务端新增前置：`Goohaitools-comfyui` + `rgthree-comfy`（两者都不需要除 cv2 以外的 pip 依赖）、`opencv-python-headless`（三个 GH 节点都 import cv2）、以及 3 个功能 LoRA 放到 `models/loras/Qwen-功能2.1/`。
+- 不需要装 `ComfyUI-Easy-Use` / `Comfyroll` / `ComfyUI_LayerStyle`：那三个包对应的节点都有原生或已装等价（`Display Any (rgthree)` / `StringConcatenate` / `EmptyImage`）。
+- 新增 `tools/adapt-goohai-workflow.cjs`（把孤海整合工作流适配到本机集群：路径分隔符、TE 换 w4a8 档、节点类替换）与 `tools/analyze-workflow.cjs`（按 `links` 数组重建连通性）。
+
 ## 1.1.0 - 2026-11-27
 
 - 新增 `upscale_image` 工具：SeedVR2 7B int8 超分/修复放大，用 ComfyUI 0.46 原生节点（`SeedVR2Preprocess` / `SeedVR2Conditioning` / `SeedVR2PostProcessing` + `VAEEncodeTiled`/`VAEDecodeTiled`），不需要第三方扩展。

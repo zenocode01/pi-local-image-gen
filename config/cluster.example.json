@@ -40,5 +40,32 @@
     "color": "lab",
     "tile": 512,
     "overlap": 128
+  },
+  "edit": {
+    "unet": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+    "te": "qwen3vl_8b_w4a8.safetensors",
+    "teType": "qwen_image",
+    "vae": "qwen_image_2.1_vae_bf16.safetensors",
+    "ports": [8203, 8204],
+    "sigmas": "1.0, 0.978453, 0.954180, 0.926626, 0.895080, 0.845148, 0.704534, 0.150000, 0",
+    "longest": 1024,
+    "grow": 1.2,
+    "loras": {
+      "remove": {
+        "name": "Qwen-功能2.1/Qwen2.1_万物移除Remove_GH.safetensors",
+        "strength": 1.0,
+        "note": "移除遮罩区域的物体/人物并补全背景"
+      },
+      "consistency": {
+        "name": "Qwen-功能2.1/Qwen2.1 一致性无偏移_GH_V1.0.safetensors",
+        "strength": 0.48,
+        "note": "区域内换物/换装, 保持光照色温与原图一致"
+      },
+      "outpaint": {
+        "name": "Qwen-功能2.1/Qwen2.1_扩图_GH_3750.safetensors",
+        "strength": 0.7,
+        "note": "向画外扩展场景"
+      }
+    }
   }
 }
