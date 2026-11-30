@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.1 - 2026-11-30
+
+- 重写 `tools/wf2api.cjs`：拿「Qwen2.1-Turbo整合」的 5 条分支（移除 / 扩图 / 一致性 / SeedVR2 超分 / T2I+PE）做验收，现在 **5/5 一条命令转 API 并提交成功**（热实例 15–54 s，冷实例首轮 300–360 s）。内置的规则全部来自实测：
+  - **忽略 `mode`**：保存态里 133/154 节点是 `mode=4`(bypass)，原样提交整链不出图也不报错。
+  - **`widgets_values` 三态对齐**：先按前端 `inputs[].widget` 全序（被连线隐藏的 widget 仍占位）→ 长度不等时按参数类型贪心对齐（条件隐藏的 widget 不存值，如 `ResolutionSelector` 选 `selection` 时少一个 `resolution`，按序回填会把宽高比塞进分辨率）→ 没有 widget 标记的才按 `object_info` 顺序回填。
+  - **嵌套 widget 用点号名**（`sampling_mode.seed`/`sampling_mode.temperature`），扁平 `seed` 会报 `required_input_missing`。
+  - **候选列表三种写法都要认**：`["COMBO", {options}]`、`[["a","b"]]`、`["IMAGE", {}]`（0.46 的 `LoadImage` 不给候选）。误判成「不在选项里」会把模型名清成 `undefined`。
+  - **穿透 vs 丢弃**：`Display Any` / `Reroute` / `Power Lora Loader` 有数据流必须穿透；`Note` / `Label` / `Fast Groups Bypasser` / `Image Comparer` 才是纯标注。
+  - **新增 `--gh-image`**：`LoadImageGoohai` 只认前端 clipspace 临时图，纯 API 提交时那些文件多半已被清（实测它输出 None，下游 `GetImageSize` 报 `'NoneType' object has no attribute 'shape'`）→ 整节点换成原生 `LoadImage`。
+  - **新增 `--mask-solid`**：换掉 GH loader 后遮罩入口没源，接全图 `SolidMask`（`SolidMask` 的 `value` 范围是 **0~1**，不是 0~255）。
+  - 新增常量折叠（`PrimitiveStringMultiline`/`PrimitiveNode`）、孤儿节点剪枝（标注节点丢弃后遗留的历史 `LoadImage` 会因缺 `image` 直接 400）、`--report` 打印每一处修补。
+- `edit_image` 新增画布保护 `edit.maxCanvas`（默认 4096）：`GH_CropRestore` 是按画布尺寸回贴的，实测 16441×7370 的输入会直接产出 1.2 亿像素的图；超限时在链首插 `ImageScale` 缩画布，`rect`/`pad`/自适应长边都按缩放后的画布坐标算。
+
 ## 1.2.0 - 2026-11-28
 
 - 新增 `edit_image` 工具：对已有图片做局部编辑/移除/扩图。链路是孤海(Goohai)的 `GH_MaskCropV2`（按遮罩框裁剪）→ `图像缩放V2_孤海` → `TextEncodeQwenImage21GH`（`mode=填充`，`image_01..` 是多参考图入口）→ `LoraLoaderModelOnly` → `BasicGuider` → `SamplerCustomAdvanced`(`ManualSigmas` 9 段 + `euler`) → `VAEDecode` → `GH_CropRestore`（回贴原图并自动羽化边界）。扩图走 `孤海外补画板可视化`，不经裁剪回贴。

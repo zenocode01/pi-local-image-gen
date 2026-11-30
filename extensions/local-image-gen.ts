@@ -62,6 +62,7 @@ type EditSpec = {
 	longest: number; // 自适应长边的上限。太小会把裁剪框压缩生成再放大回贴, 尺度失配会在遮罩边界留下可见接缝
 	autoLongest?: boolean; // 默认 true: 按裁剪框实际尺寸定长边; 显式传 args.longest 则强制固定值
 	grow: number; // GH_MaskCropV2 遮罩框外扩系数
+	maxCanvas?: number; // 画布长边上限。GH_CropRestore 是回贴到原图尺寸的, 实测 16441x7370 的输入会直接产出 1.2 亿像素; 超过这个值先缩画布
 	loras: Record<string, { name: string; strength: number; note: string }>;
 };
 
@@ -135,6 +136,7 @@ const DEFAULT_CLUSTER: Cluster = {
 		sigmas: "1.0, 0.978453, 0.954180, 0.926626, 0.895080, 0.845148, 0.704534, 0.414568, 0.150000, 0",
 		longest: 1536, // 自适应上限: 12GB 卡上 turbo int8 能稳当跑的量级
 		grow: 1.2,
+		maxCanvas: 4096, // 实测原工作流拿 16441x7370 的输入能跑出 1.2 亿像素的图, 这里卡住
 		loras: {
 			remove: { name: "Qwen-功能2.1/Qwen2.1_万物移除Remove_GH.safetensors", strength: 1.0, note: "移除遮罩区域的物体/人物并补全背景" },
 			consistency: { name: "Qwen-功能2.1/Qwen2.1 一致性无偏移_GH_V1.0.safetensors", strength: 0.48, note: "遮罩区域内换物/换装, 保持光照色温与原图一致" },
@@ -331,6 +333,7 @@ type EditOpts = {
 	padPx?: [number, number, number, number]; // 扩图: 左,右,上,下 像素
 	srcW: number;
 	srcH: number;
+	canvasScale?: number; // >1 表示已先把画布缩到这个倍数(见 maxCanvas)
 	lora: { name: string; strength: number };
 	prompt: string;
 	negative: string;
@@ -345,6 +348,14 @@ function editWorkflow(e: EditSpec, o: EditOpts) {
 	const g: Record<string, any> = {};
 	g["1"] = { class_type: "LoadImage", inputs: { image: o.image } };
 
+	// 超大原图先缩画布: 回贴环节按画布尺寸输出, 不缩就会出亿级像素的图
+	const cf = o.canvasScale ?? 1;
+	let canvasRef: any = ["1", 0];
+	if (cf > 1) {
+		g["0"] = { class_type: "ImageScale", inputs: { image: ["1", 0], upscale_method: "lanczos", width: o.srcW, height: o.srcH, crop: "center" } };
+		canvasRef = ["0", 0];
+	}
+
 	let maskRef: any;
 	if (o.mask) {
 		g["2"] = { class_type: "LoadImageMask", inputs: { image: o.mask, channel: "red" } };
@@ -355,7 +366,7 @@ function editWorkflow(e: EditSpec, o: EditOpts) {
 		g["4"] = { class_type: "MaskComposite", inputs: { destination: ["3", 0], source: ["2", 0], x: o.rectPx[0], y: o.rectPx[1], operation: "add" } };
 		maskRef = ["4", 0];
 	} else {
-		g["2"] = { class_type: "GetImageSize", inputs: { image: ["1", 0] } };
+		g["2"] = { class_type: "GetImageSize", inputs: { image: canvasRef } };
 		g["3"] = { class_type: "SolidMask", inputs: { value: 1.0, width: ["2", 0], height: ["2", 1] } };
 		maskRef = ["3", 0];
 	}
@@ -365,14 +376,14 @@ function editWorkflow(e: EditSpec, o: EditOpts) {
 	let imgRef: any, m2Ref: any, seamRef: any;
 	if (cropped) {
 		g["10"] = { class_type: "GH_MaskCropV2", inputs: {
-			图像: ["1", 0], 遮罩: maskRef, 遮罩填充: true,
+			图像: canvasRef, 遮罩: maskRef, 遮罩填充: true,
 			扩展系数上: e.grow, 扩展系数下: e.grow, 扩展系数左: e.grow, 扩展系数右: e.grow,
 			输出尺寸: "原像素", 自定义宽: e.longest, 自定义高: e.longest, 倍数取整: 8 } };
 		imgRef = ["10", 1]; m2Ref = ["10", 2]; seamRef = ["10", 0];
 	} else {
 		// 外补画板可视化 输出 0=图像 1=遮罩(白=新区域) 2=外补是否存在
 		g["10"] = { class_type: "孤海外补画板可视化", inputs: {
-			图像: ["1", 0], 单位: "像素",
+			图像: canvasRef, 单位: "像素",
 			左: o.padPx[0], 右: o.padPx[1], 上: o.padPx[2], 下: o.padPx[3],
 			最大输出长边: e.longest, 整除数: 8, 外补颜色: "#000000" } };
 		imgRef = ["10", 0]; m2Ref = ["10", 1];
@@ -584,19 +595,23 @@ export default function (pi: ExtensionAPI) {
 				return { content: [{ type: "text", text: `读不到输入图片: ${args.input}` }], details: { error: "bad_input" }, isError: true };
 			}
 			const [srcW, srcH] = imageSize(src);			if (!srcW || !srcH) return { content: [{ type: "text", text: `无法解析图片尺寸(支持 PNG/JPEG): ${args.input}` }], details: { error: "bad_size" }, isError: true };
+			// 画布保护: GH_CropRestore 按画布尺寸回贴, 不卡就会出亿级像素的图(实测输入 16441x7370)
+			const maxCanvas = e.maxCanvas ?? 4096;
+			const canvasScale = Math.max(1, Math.max(srcW, srcH) / maxCanvas);
+			const cw = Math.max(8, Math.round(srcW / canvasScale)), ch = Math.max(8, Math.round(srcH / canvasScale));
 
 			let rectPx: [number, number, number, number] | undefined;
 			if (args.rect) {
 				const q = parseQuad(args.rect);
 				if (!q) return { content: [{ type: "text", text: 'rect 需要四个数, 如 "0.25,0.25,0.5,0.5"' }], details: { error: "bad_rect" }, isError: true };
 				const [x, y, w, h] = q;
-				const px = [Math.round(Math.min(1, Math.max(0, x)) * srcW), Math.round(Math.min(1, Math.max(0, y)) * srcH)];
-				const pw = Math.max(8, Math.round(Math.min(1, Math.max(0, w)) * srcW));
-				const ph = Math.max(8, Math.round(Math.min(1, Math.max(0, h)) * srcH));
-				rectPx = [Math.min(px[0], srcW - pw), Math.min(px[1], srcH - ph), pw, ph];
+				const px = [Math.round(Math.min(1, Math.max(0, x)) * cw), Math.round(Math.min(1, Math.max(0, y)) * ch)];
+				const pw = Math.max(8, Math.round(Math.min(1, Math.max(0, w)) * cw));
+				const ph = Math.max(8, Math.round(Math.min(1, Math.max(0, h)) * ch));
+				rectPx = [Math.min(px[0], cw - pw), Math.min(px[1], ch - ph), pw, ph];
 			}
 			let padPx: [number, number, number, number] | undefined;
-			if (op === "outpaint") padPx = (parseQuad(args.pad) ?? [256, 256, 256, 256]) as [number, number, number, number];
+			if (op === "outpaint") padPx = ((parseQuad(args.pad) ?? [256, 256, 256, 256]).map((v) => Math.max(8, Math.round(v / canvasScale)))) as [number, number, number, number];
 
 			const port = pickPort(e);
 			if (port === null) return { content: [{ type: "text", text: `编辑用的 ${e.ports.length} 个实例都在忙, 稍后重试。` }], details: { error: "all_busy" }, isError: true };
@@ -613,12 +628,12 @@ export default function (pi: ExtensionAPI) {
 				const autoLongest = e.autoLongest !== false && args.longest === undefined;
 				let longest = args.longest ?? e.longest;
 				if (autoLongest) {
-					const cropLong = rectPx ? Math.max(rectPx[2], rectPx[3]) * e.grow : padPx ? Math.max(srcW, srcH) + Math.max(padPx[0] + padPx[1], padPx[2] + padPx[3]) : Math.max(srcW, srcH);
+					const cropLong = rectPx ? Math.max(rectPx[2], rectPx[3]) * e.grow : padPx ? Math.max(cw, ch) + Math.max(padPx[0] + padPx[1], padPx[2] + padPx[3]) : Math.max(cw, ch);
 					longest = Math.max(768, Math.min(e.longest, Math.round(cropLong / 8) * 8));
 				}
 				const t0 = Date.now();
 				const graph = editWorkflow({ ...e, longest }, {
-					image: upName, mask: upMask, rectPx, padPx, srcW, srcH,
+					image: upName, mask: upMask, rectPx, padPx, srcW: cw, srcH: ch, canvasScale,
 					lora: { name: lora.name, strength: args.strength ?? lora.strength },
 					prompt: args.prompt, negative: args.negative ?? "", seed,
 				});
@@ -637,10 +652,10 @@ export default function (pi: ExtensionAPI) {
 				const region = upMask ? `遮罩图 ${args.mask}` : rectPx ? `矩形 ${rectPx.join(",")}px` : "整图";
 				return {
 					content: [
-						{ type: "text", text: `编辑完成(${op}) ${srcW}x${srcH} → ${ow || "?"}x${oh || "?"}, ${secs.toFixed(1)}s, 生成尺度长边 ${longest}${autoLongest ? "(自适应)" : "(指定)"}, 强度 ${args.strength ?? lora.strength}, 区域=${region}, 网关 :${port}, seed ${seed}\n本地文件: ${local}` },
+						{ type: "text", text: `编辑完成(${op}) ${srcW}x${srcH} → ${ow || "?"}x${oh || "?"}, ${secs.toFixed(1)}s, 生成尺度长边 ${longest}${autoLongest ? "(自适应)" : "(指定)"}${canvasScale > 1 ? `, 画布已缩到 ${cw}x${ch}(原图超 ${maxCanvas} 长边)` : ""}, 强度 ${args.strength ?? lora.strength}, 区域=${region}, 网关 :${port}, seed ${seed}\n本地文件: ${local}` },
 						{ type: "image", data: buf.toString("base64"), mimeType: "image/png" },
 					],
-					details: { op, lora: lora.name, strength: args.strength ?? lora.strength, longest, input: args.input, out: local, from: [srcW, srcH], to: [ow, oh], region: upMask ?? rectPx ?? "full", gateway: port, seconds: secs, seed, kb: Math.round(buf.length / 1024) },
+					details: { op, lora: lora.name, strength: args.strength ?? lora.strength, longest, input: args.input, out: local, from: [srcW, srcH], to: [ow, oh], canvas: [cw, ch], region: upMask ?? rectPx ?? "full", gateway: port, seconds: secs, seed, kb: Math.round(buf.length / 1024) },
 				};
 			} catch (err: any) {
 				return { content: [{ type: "text", text: `图片编辑失败 (${op} @${cluster.host}:${port}): ${err?.message ?? err}` }], details: { error: String(err?.message ?? err), gateway: port, op }, isError: true };

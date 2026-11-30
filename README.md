@@ -117,7 +117,7 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 | `shift` | 存在则插入 `ModelSamplingAuraFlow(shift)`，Z-Image 需要 `3.0`，Qwen 系不要 |
 | `loader` | `"plain"` 或 `"distorch"`（后者需 ComfyUI-MultiGPU） |
 | `upscale` | SeedVR2 超分配置：`unet` / `vae` / `ports` / `color`(`lab`\|`wavelet`\|`adain`\|`none`) / `tile` / `overlap`。与生图模型共用 `ports` 时，同一时刻只会有一个任务在跑（锁按网关而非按模型） |
-| `edit` | 局部编辑/扩图配置：`unet`/`te`/`teType`/`vae`/`ports`/`sigmas`(`ManualSigmas` 9 段)/`longest`(送进 DiT 的长边, 超它会语义漂移)/`grow`(遮罩框外扩系数)/`loras.<op>`(`name`+`strength`+`note`)。**`unet`/`te`/`vae` 要与 `models.qwen` 用完全相同的路径字符串**，否则同一份文件会被当成两个模型反复换入换出 |
+| `edit` | 局部编辑/扩图配置：`unet`/`te`/`teType`/`vae`/`ports`/`sigmas`(`ManualSigmas` 9 段)/`longest`(送进 DiT 的长边, 超它会语义漂移)/`grow`(遮罩框外扩系数)/`maxCanvas`(画布长边上限, 默认 4096)/`loras.<op>`(`name`+`strength`+`note`)。**`unet`/`te`/`vae` 要与 `models.qwen` 用完全相同的路径字符串**，否则同一份文件会被当成两个模型反复换入换出 |
 | `expert` / `donor` | DisTorch 配额串与捐赠设备，如 `"cuda:0,11gb;cpu,*"` |
 | `ports` | 该模型可用的 ComfyUI 端口列表；每个端口同一时刻只跑一个请求，全忙会明确报「换 model」而不是排队死等 |
 
@@ -136,6 +136,26 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 | `steps` | `8` | `8` | `20` |
 
 Z-Image 的权威配置来自 ComfyUI 自带 blueprints（`Text to Image (Z-Image-Turbo).json`，注意它包在 subgraph 里，要展开 `definitions.subgraphs[0].nodes` 才是真实 `widgets_values`）。`shift` 漏掉会出构图散架的图，而不是报错。
+
+## 把别人现成的整合工作流接进来（`tools/wf2api.cjs`）
+
+前端导出的 `workflow.json` 不能直接当 API prompt 提交。这工具按 SaveImage 节点取上游子图并转成 API 格式，选项全部是实测出来的：
+
+```bash
+curl -s http://<host>:8190/object_info > /tmp/oi.json
+node tools/wf2api.cjs <workflow.json> /tmp/oi.json <saveImageId> /tmp/api.json \
+     --image agent-in.png --gh-image agent-in.png --mask-solid --report
+```
+
+| 开关 | 作用 |
+|---|---|
+| `<saveImageId>` | 一个工作流里多个 `SaveImage` 就是多条分支，每个 id 转一条（实测那份「Qwen2.1-Turbo整合」有 5 条） |
+| `--image` | 把所有 `LoadImage`/`LoadImageMask` 换成本机 input 目录里确定存在的图 |
+| `--gh-image` | 把 `LoadImageGoohai` 整节点换成原生 `LoadImage`（它只认前端 clipspace 临时图） |
+| `--mask-solid` | GH 的遮罩入口没源时接全图 `SolidMask` |
+| `--report` | 打印每一处自动修补，不让它静默改数据 |
+
+自动处理的部分：忽略 `mode`（bypass 节点保留但照常提交）、穿透 `Display Any`/`Reroute`/`Power Lora Loader`、丢弃 `Note`/`Label`/`Fast Groups Bypasser`/`Image Comparer`、折叠 `Primitive*` 常量、剪掉没下游的孤儿节点、按参数类型对齐 `widgets_values`（条件隐藏的 widget 不存值）、嵌套 widget 用点号名（`sampling_mode.seed`）。
 
 ## 实测性能（8× RTX 3080 Ti 12GB，每卡一实例，1024²）
 
@@ -168,6 +188,11 @@ Z-Image 的权威配置来自 ComfyUI 自带 blueprints（`Text to Image (Z-Imag
 - **服务器到 GitHub 不通** → 本机下载 `https://codeload.github.com/<owner>/<repo>/zip/refs/heads/main` 再 `scp` 过去解压到 `custom_nodes/`。
 - **ModelScope 下载全 FAIL** → 部分仓库路径带 `split_files/` 前缀，且只有 `master` 分支有文件（`main` 返回 0 个文件）；`curl` 必须 `-L`。
 - **`--cuda-device 0,1` 并不会把权重摊到两张卡** → ComfyUI 的溢出走系统内存（实测第二卡只占 263 MiB）。官方 `SelectModelDevice`/`SelectCLIPDevice`/`SelectVAEDevice` 节点能把**不同组件**分到不同卡，但对 6–7B 规模实测更慢（9.28 s vs 8.56 s）。多卡在这种机器上的正确用法是**多实例并发**。
+- **整套工作流提交后不出图、也不报错** → 前端保存态里大量节点是 `mode=4`(bypass)（实测那份整合工作流 133/154），提交 API 时必须忽略 mode；另外 `Display Any` 这类节点是有数据流的，当标注丢掉就会断链。用 `tools/wf2api.cjs --report`。
+- **参数明显错位（宽高比跑进分辨率里）** → `widgets_values` 里被连线隐藏的 widget 仍占位、被条件隐藏的 widget 又不占位，只能按参数类型对齐，不能按序回填。
+- **`'NoneType' object has no attribute 'shape'`（`GetImageSize`/GH 节点）** → 孤海 `LoadImageGoohai` 读的是前端 clipspace 临时图，纯 API 提交时那些文件多半已被清；用 `--gh-image` 换成原生 `LoadImage`。
+- **`SolidMask` 出来全黑/全白反了** → 它的 `value` 范围是 **0~1**，不是 0~255。
+- **`edit_image` 跑超大原图极慢或输出巨大** → `GH_CropRestore` 按画布尺寸回贴，实测 16441×7370 的输入会产出 1.2 亿像素；`edit.maxCanvas`（默认 4096）会先在链首缩画布。
 
 ## License
 
