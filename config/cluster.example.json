@@ -68,5 +68,15 @@
         "note": "向画外扩展场景"
       }
     }
+  },
+  "mode": {
+    "chatService": "qwen4-unc.service",
+    "chatHealthUrl": "http://127.0.0.1:18021/health",
+    "freeMiB": 9000,
+    "sudo": true,
+    "fallbackProvider": "qwen-work02",
+    "fallbackModel": "qwen4-35b-a3b-custom-qwen4-uncensored-ad-q6k",
+    "backProvider": "strata-local",
+    "backModel": "qwen4-unc-q8"
   }
 }

@@ -7,10 +7,14 @@
  *
  * 用户选模型:  /image-model  → 选择列表;  /image-model <key> → 直接设默认
  * 也支持调用时传 model 参数临时覆盖。默认值写回配置文件, 跨会话保留。
+ *
+ * 显存模式:  /image-mode → 看状态; /image-mode image → 停聊天模型给出图腾显存;
+ *            /image-mode chat → 启回聊天模型。聊天模型和出图抢同一批卡时用。
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 
@@ -40,6 +44,7 @@ type Cluster = {
 	models: Record<string, ModelSpec>;
 	upscale?: UpscaleSpec;
 	edit?: EditSpec;
+	mode: ModeSpec;
 };
 
 type UpscaleSpec = {
@@ -64,6 +69,23 @@ type EditSpec = {
 	grow: number; // GH_MaskCropV2 遮罩框外扩系数
 	maxCanvas?: number; // 画布长边上限。GH_CropRestore 是回贴到原图尺寸的, 实测 16441x7370 的输入会直接产出 1.2 亿像素; 超过这个值先缩画布
 	loras: Record<string, { name: string; strength: number; note: string }>;
+};
+
+// 显存模式: 聊天模型(文本)和 ComfyUI(生图)抢同一批卡, 一条命令切换谁上场。
+// 默认值对应 work-03: qwen4-unc.service(llama.cpp :18021) + 8 个 ComfyUI 实例。
+type ModeSpec = {
+	chatService: string; // 聊天模型的 systemd 单元名
+	chatHealthUrl: string; // 健康检查: 200 且响应含 ok 才算就绪(加载 35B 要一两分钟)
+	freeMiB: number; // 出图模式: 每张卡要求的最小空闲显存(MiB)
+	sudo: boolean; // systemctl 走 sudo -n(单元装在 /etc/systemd/system 时非 root 停不了)
+	imageWaitSec: number; // 等显存释放的超时
+	chatWaitSec: number; // 等聊天服务就绪的超时
+	// 出图模式会停掉聊天模型, 而 pi 自己的对话模型常常就是它 → 停完把 pi 切到别处,
+	// 否则下一句话就没人接。chat 模式再切回来。找不到就只在输出里提醒手动 /model。
+	fallbackProvider?: string;
+	fallbackModel?: string;
+	backProvider?: string;
+	backModel?: string;
 };
 
 // 内置默认: work-03, 8×RTX 3080 Ti 12GB, 每卡一个 ComfyUI 实例
@@ -143,6 +165,18 @@ const DEFAULT_CLUSTER: Cluster = {
 			outpaint: { name: "Qwen-功能2.1/Qwen2.1_扩图_GH_3750.safetensors", strength: 0.7, note: "向画外扩展场景(用 pad 指定四边扩展量)" },
 		},
 	},
+	mode: {
+		chatService: "qwen4-unc.service",
+		chatHealthUrl: "http://127.0.0.1:18021/health",
+		freeMiB: 9000, // 实测: 停掉聊天模型后每卡能回到 9GB 以上, 20B/超分才跑得动
+		sudo: true,
+		imageWaitSec: 60,
+		chatWaitSec: 150, // llama.cpp 加载 35B Q8 实测 60–90s, 留足余量
+		fallbackProvider: "qwen-work02",
+		fallbackModel: "qwen4-35b-a3b-custom-qwen4-uncensored-ad-q6k",
+		backProvider: "strata-local",
+		backModel: "qwen4-unc-q8",
+	},
 };
 
 function cfgPath(): string {
@@ -191,6 +225,7 @@ function loadCluster() {
 						loras: { ...(DEFAULT_CLUSTER.edit as EditSpec).loras, ...(raw.edit.loras ?? {}) },
 					}
 				: DEFAULT_CLUSTER.edit,
+			mode: { ...DEFAULT_CLUSTER.mode, ...(raw?.mode ?? {}) },
 		};
 		cfgFile = p;
 	} catch (err: any) {
@@ -283,6 +318,56 @@ async function waitHistoryNode(base: string, pid: string, node: string, signal?:
 function pickPort(m: ModelSpec | UpscaleSpec): number | null {
 	for (const p of m.ports) if (!busy.has(p)) return p;
 	return null;
+}
+
+const allPorts = () => [...new Set([...Object.values(cluster.models).flatMap((m) => m.ports), ...(cluster.upscale?.ports ?? []), ...(cluster.edit?.ports ?? [])])];
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// 外部命令(systemctl / sudo): 不抛错, 把退出码和输出一起带回来 —— 调用方要据此给人话提示
+function run(cmd: string, args: string[], timeoutMs = 90_000): Promise<{ code: number; text: string }> {
+	return new Promise((resolve) => {
+		execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+			const c = (err as any)?.code;
+			resolve({ code: err ? (typeof c === "number" ? c : 1) : 0, text: `${stdout ?? ""}${stderr ?? ""}`.trim() });
+		});
+	});
+}
+
+function systemctl(m: ModeSpec, ...args: string[]) {
+	// sudo -n: 非交互。没配 NOPASSWD 时立刻失败, 而不是卡在那里等输入
+	return m.sudo ? run("sudo", ["-n", "systemctl", ...args]) : run("systemctl", args);
+}
+
+// 每张卡的空闲显存。每个 ComfyUI 实例只看得见自己那张卡(--cuda-device N),
+// 所以 devices[0].vram_free 就是那个网关对应卡的真实空闲(与 nvidia-smi 差 20–30MiB, 是 torch 自己的开销)
+async function vramFree(): Promise<{ port: number; freeMiB: number }[]> {
+	const got = await Promise.all(
+		allPorts().map(async (port) => {
+			try {
+				const j = await jsonRequest(`http://${cluster.host}:${port}`, "/system_stats", undefined, AbortSignal.timeout(4000));
+				const d = j?.devices?.[0];
+				return d ? { port, freeMiB: Math.round((d.vram_free ?? 0) / 1048576) } : null;
+			} catch {
+				return null;
+			}
+		}),
+	);
+	return got.filter((x): x is { port: number; freeMiB: number } => x !== null);
+}
+
+const lowest = (v: { freeMiB: number }[]) => (v.length ? Math.min(...v.map((x) => x.freeMiB)) : -1);
+const vramLine = (v: { port: number; freeMiB: number }[]) => v.map((x) => `:${x.port} ${x.freeMiB}`).join("  ");
+
+async function chatState(m: ModeSpec) {
+	const [enabled, active] = await Promise.all([systemctl(m, "is-enabled", m.chatService), systemctl(m, "is-active", m.chatService)]);
+	let health = "连不上";
+	try {
+		const r = await fetch(m.chatHealthUrl, { signal: AbortSignal.timeout(3000) });
+		const t = (await r.text()).trim();
+		health = r.ok ? (/\bok\b/i.test(t) ? "ok" : t.slice(0, 24) || "?") : `HTTP ${r.status}`;
+	} catch {}
+	return { enabled: enabled.text || "?", active: active.text || "?", health };
 }
 
 // SeedVR2 超分, 对应官方 workflow utility_seedvr2_7b_int8_upscale_image.json
@@ -701,15 +786,154 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// ---- /image-mode: 聊天模型(文本) 与 ComfyUI(生图) 抢同一批卡时的显存切换 ----
+
+	// 出图模式停掉的很可能正是 pi 自己在用的对话模型 → 停完把 pi 切到别处, 否则下一句话没人接
+	async function followModel(ctx: ExtensionCommandContext, provider?: string, model?: string): Promise<string | null> {
+		if (!provider || !model) return null;
+		const found = ctx.modelRegistry.find(provider, model);
+		if (!found) return `没找到 ${provider}/${model}(models.json 里配了吗), 要手动 /model`;
+		const ok = await pi.setModel(found);
+		return ok ? null : `${provider}/${model} 切不过去(缺 key?), 要手动 /model`;
+	}
+
+	async function reportStatus(ctx: ExtensionCommandContext, m: ModeSpec) {
+		const [st, vram] = await Promise.all([chatState(m), vramFree()]);
+		const lo = lowest(vram);
+		const mode =
+			st.active !== "active" ? "出图模式(聊天模型已停)"
+			: st.health !== "ok" ? "聊天模型在跑但还没就绪(正在加载?)"
+			: lo >= m.freeMiB ? "聊天与出图都够用"
+			: "聊天和出图挤在一起";
+		const tip =
+			st.active !== "active" ? "/image-mode chat 启回聊天模型"
+			: lo >= m.freeMiB ? "两种都能跑, 不用切"
+			: `/image-mode image 停聊天模型, 每卡让出 ${m.freeMiB}MiB 给出图(20B/超分需要)`;
+		ctx.ui.notify(
+			[
+				`显存模式: ${mode}`,
+				`聊天模型: ${m.chatService}  ${st.enabled}/${st.active}, /health ${st.health}`,
+				`ComfyUI:   ${vram.length}/${allPorts().length} 网关在线 @ ${cluster.host}`,
+				`每卡空闲(MiB): ${vramLine(vram) || "取不到"}`,
+				`最低 ${lo} MiB(出图宽裕要 ≥ ${m.freeMiB}) → ${tip}`,
+			].join("\n"),
+			st.active !== "active" || lo >= m.freeMiB ? "info" : "warning",
+		);
+	}
+
+	async function toImage(ctx: ExtensionCommandContext, m: ModeSpec) {
+		const t0 = Date.now();
+		if ((await chatState(m)).active !== "active") {
+			const vram = await vramFree();
+			ctx.ui.notify(`已经是出图模式: ${m.chatService} 停着, 每卡空闲最低 ${lowest(vram)} MiB\n${vramLine(vram)}`, "info");
+			return;
+		}
+		ctx.ui.setStatus("image-mode", `停 ${m.chatService} 腾显存…`);
+		ctx.ui.notify(`⮕ 停 ${m.chatService}, 等每张卡空闲 ≥ ${m.freeMiB} MiB…`, "info");
+		const stop = await systemctl(m, "stop", m.chatService);
+		if (stop.code !== 0) {
+			ctx.ui.setStatus("image-mode", undefined);
+			ctx.ui.notify(`systemctl stop 失败(exit ${stop.code}): ${stop.text.slice(0, 200) || "无输出"}${m.sudo ? "\n(需要 sudo NOPASSWD; 单元不在系统目录就把 mode.sudo 关掉)" : ""}`, "error");
+			return;
+		}
+		const deadline = Date.now() + m.imageWaitSec * 1000;
+		let vram = await vramFree();
+		let lo = lowest(vram);
+		while (lo < m.freeMiB && Date.now() < deadline) {
+			await sleep(2000);
+			vram = await vramFree();
+			lo = lowest(vram);
+			ctx.ui.setStatus("image-mode", `等显存释放… ${Math.round((Date.now() - t0) / 1000)}s, 最低 ${lo} MiB`);
+		}
+		ctx.ui.setStatus("image-mode", undefined);
+		const secs = Math.round((Date.now() - t0) / 1000);
+		const enough = lo >= m.freeMiB;
+		// 先给 pi 换个能说话的模型, 再报告
+		let modelNote = "";
+		if (ctx.model?.provider === m.backProvider) {
+			modelNote = (await followModel(ctx, m.fallbackProvider, m.fallbackModel)) ?? `pi 已切到 ${m.fallbackProvider}/${m.fallbackModel}(本机聊天模型停了)`;
+		}
+		ctx.ui.notify(
+			[
+				enough ? `✔ 出图模式就绪(${secs}s): ${m.chatService} 已停` : `⚠ 等了 ${secs}s, 最低仍只有 ${lo} MiB(要 ≥ ${m.freeMiB}) —— 卡上还有别的东西占着`,
+				`每卡空闲(MiB): ${vramLine(vram)}`,
+				modelNote,
+			].filter(Boolean).join("\n"),
+			enough ? "info" : "warning",
+		);
+	}
+
+	async function toChat(ctx: ExtensionCommandContext, m: ModeSpec) {
+		const t0 = Date.now();
+		let st = await chatState(m);
+		if (st.active === "active" && st.health === "ok") {
+			const vram = await vramFree();
+			ctx.ui.notify(`聊天模型已就绪: ${m.chatService} ${st.enabled}/${st.active}, /health ${st.health}; 每卡空闲最低 ${lowest(vram)} MiB`, "info");
+			return;
+		}
+		ctx.ui.setStatus("image-mode", `启动 ${m.chatService}…`);
+		ctx.ui.notify(`⮕ 启动 ${m.chatService}, 等 /health ok(加载 35B 约 60–90s)…`, "info");
+		const start = await systemctl(m, "start", m.chatService);
+		if (start.code !== 0) {
+			ctx.ui.setStatus("image-mode", undefined);
+			ctx.ui.notify(`systemctl start 失败(exit ${start.code}): ${start.text.slice(0, 200) || "无输出"}${m.sudo ? "\n(需要 sudo NOPASSWD; 单元不在系统目录就把 mode.sudo 关掉)" : ""}`, "error");
+			return;
+		}
+		const deadline = Date.now() + m.chatWaitSec * 1000;
+		while (st.health !== "ok" && Date.now() < deadline) {
+			await sleep(3000);
+			st = await chatState(m);
+			ctx.ui.setStatus("image-mode", `等聊天模型就绪… ${Math.round((Date.now() - t0) / 1000)}s (${st.active})`);
+		}
+		ctx.ui.setStatus("image-mode", undefined);
+		const secs = Math.round((Date.now() - t0) / 1000);
+		const ok = st.health === "ok";
+		let modelNote = "";
+		if (ok && ctx.model?.provider === m.fallbackProvider) {
+			modelNote = (await followModel(ctx, m.backProvider, m.backModel)) ?? `pi 已切回 ${m.backProvider}/${m.backModel}`;
+		}
+		const vram = await vramFree();
+		ctx.ui.notify(
+			[
+				ok ? `✔ 聊天模式就绪(${secs}s): ${m.chatService} ${st.enabled}/${st.active}` : `⚠ 等了 ${secs}s 还没就绪(${st.active}, /health ${st.health})`,
+				`每卡空闲(MiB): ${vramLine(vram)}`,
+				modelNote,
+			].filter(Boolean).join("\n"),
+			ok ? "info" : "warning",
+		);
+	}
+
+	pi.registerCommand("image-mode", {
+		description: "切换显存模式: 不带参数/status=看状态, image=停聊天模型给出图腾显存, chat=启回聊天模型",
+		getArgumentCompletions: (prefix: string) => {
+			const items = ["status", "image", "chat"].filter((v) => v.startsWith(prefix)).map((v) => ({ value: v, label: v }));
+			return items.length ? items : null;
+		},
+		handler: async (args, ctx) => {
+			const m = cluster.mode;
+			const a = (args ?? "").trim().toLowerCase();
+			if (a === "" || a === "status" || a === "st") return reportStatus(ctx, m);
+			if (a === "image" || a === "img") return toImage(ctx, m);
+			if (a === "chat") return toChat(ctx, m);
+			ctx.ui.notify("用法: /image-mode [status|image|chat]", "warning");
+		},
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
-		const all = [...Object.values(cluster.models).flatMap((m) => m.ports), ...(cluster.upscale?.ports ?? []), ...(cluster.edit?.ports ?? [])];
-		const uniq = [...new Set(all)];
-		Promise.all(uniq.map((p) => fetch(`http://${cluster.host}:${p}/system_stats`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false)))
-			.then((ok) => {
-				const up = ok.filter(Boolean).length;
-				const tail = cfgWarn ? ` · ${cfgWarn}` : "";
-				ctx.ui.notify(`文生图: ${up}/${uniq.length} 网关在线 @ ${cluster.host}, 默认 ${cluster.defaultModel}（/image-model 可换）${tail}`,
-					up === uniq.length ? "info" : up ? "warning" : "error");
-			});
+		const uniq = allPorts();
+		const ui = ctx.ui; // 先拿住 ui: 这个 handler 里有 await, 之后 ctx 会被 pi 判成 stale
+		const [ok, vram] = await Promise.all([
+			Promise.all(uniq.map((p) => fetch(`http://${cluster.host}:${p}/system_stats`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false))),
+			vramFree(),
+		]);
+		const up = ok.filter(Boolean).length;
+		const tail = cfgWarn ? ` · ${cfgWarn}` : "";
+		ui.notify(`文生图: ${up}/${uniq.length} 网关在线 @ ${cluster.host}, 默认 ${cluster.defaultModel}（/image-model 可换）${tail}`,
+			up === uniq.length ? "info" : up ? "warning" : "error");
+		// 只有真的紧张(不到出图阈值一半)才提一句, 免得每次启动都唠叨
+		const m = cluster.mode;
+		const lo = lowest(vram);
+		if (lo >= 0 && lo < m.freeMiB / 2)
+			ui.notify(`每卡最低空闲 ${lo} MiB —— 聊天模型和出图挤在一起, 跑 20B/超分前先 /image-mode image`, "warning");
 	});
 }

@@ -4,6 +4,8 @@
 
 另附 `upscale_image` 工具（SeedVR2 7B 超分），**要更大尺寸优先用超分而不是提高生成分辨率**。
 
+聊天模型和出图抢同一批卡时，`/image-mode` 一条命令让出显存或切回来。
+
 集群拓扑、模型、权重文件名、采样参数全部来自一个 JSON 配置文件，代码里没有硬编码。
 
 ## 安装
@@ -31,6 +33,27 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 然后正常提需求即可，例如「画一张新闻演播室，大屏上写『新闻播报』」。想临时换个模型就说「用 20B 那个再画一张」。
 
 另外两个工具会自动被选中：「把这张图里那艘船去掉，其他不变」走 `edit_image`（可以给遮罩图，也可以只给个矩形区域）；「放到 4K」走 `upscale_image`（比直接提高生成分辨率又快又好）。
+
+## 聊天模型与出图抢显存（`/image-mode`）
+
+聊天大模型和 ComfyUI 跑在同一批卡上时，两边会互相挤：35B Q8 聊天模型占着 8 张卡，出图每卡只剩几百 MiB，ComfyUI 照样提交成功，然后在换入换出里磨很久。`/image-mode` 就是切换谁上场：
+
+```
+/image-mode status   # 聊天服务 + 网关 + 每卡空闲显存 + 现在该不该切
+/image-mode image    # 停聊天模型，等每张卡真的空出来给出图
+/image-mode chat     # 启回聊天模型，等 /health ok
+```
+
+- **`status`** 报 `is-enabled`/`is-active`、`/health` 结果、每个网关对应卡的空闲显存（每个 ComfyUI 实例只看得见自己那张卡，所以 `/system_stats` 的 `vram_free` 就是那张卡的真实数字，与 `nvidia-smi` 差 20–30 MiB 是 torch 自己的开销），最后给一句「现在该切什么」。
+- **`image`** 停掉 systemd 单元后**轮询显存而不是 sleep**：最紧那张卡也超过 `mode.freeMiB` 才算就绪；等不到就照实报「最低仍只有 N MiB」，不假装成功。
+- **`chat`** 同理，等 `/health` 返回 ok。实测本机 35B Q8 冷启动 60–90 s，权重页还在 page cache 时 13 s；上限由 `mode.chatWaitSec` 控制。
+- **切模型**：出图模式停掉的很可能就是 pi 自己在用的对话模型，所以停完会 `pi.setModel()` 切到 `mode.fallbackProvider`/`fallbackModel`（只在当前模型正好是 `backProvider` 时切），`chat` 就绪后切回来。找不到或切不过去就只在输出里提醒手动 `/model`。
+- 启动时如果最紧那张卡的空闲**不到 `freeMiB` 的一半**，会额外提醒一句「跑 20B/超分前先 `/image-mode image`」，免得每次启动都唠叨。
+- 单元装在 `/etc/systemd/system` 时走 `sudo -n systemctl`，所以本机账号要配 NOPASSWD（或关掉 `mode.sudo`）。
+
+实测（8×3080 Ti，聊天模型占着）：`status` 报每卡最低 697 MiB；`image` 停掉后 2 秒回到每卡 10.8–11.6 GB；`chat` 启回 13 秒就绪。
+
+以前这些事靠 home 目录下一个 `comfy-mode.sh`，现在插件里直接能用。
 
 ## 服务端前置
 
@@ -120,6 +143,7 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 | `edit` | 局部编辑/扩图配置：`unet`/`te`/`teType`/`vae`/`ports`/`sigmas`(`ManualSigmas` 9 段)/`longest`(送进 DiT 的长边, 超它会语义漂移)/`grow`(遮罩框外扩系数)/`maxCanvas`(画布长边上限, 默认 4096)/`loras.<op>`(`name`+`strength`+`note`)。**`unet`/`te`/`vae` 要与 `models.qwen` 用完全相同的路径字符串**，否则同一份文件会被当成两个模型反复换入换出 |
 | `expert` / `donor` | DisTorch 配额串与捐赠设备，如 `"cuda:0,11gb;cpu,*"` |
 | `ports` | 该模型可用的 ComfyUI 端口列表；每个端口同一时刻只跑一个请求，全忙会明确报「换 model」而不是排队死等 |
+| `mode` | 显存模式（`/image-mode`）：`chatService`(systemd 单元) / `chatHealthUrl`(就绪判定) / `freeMiB`(出图时每卡最小空闲) / `sudo` / `imageWaitSec` / `chatWaitSec` / `fallbackProvider`+`fallbackModel`(停聊天模型后 pi 切到哪) / `backProvider`+`backModel`(切回哪)。按字段合并到内置默认之上 |
 
 **给不同模型分配不同实例（`ports` 不重叠）很重要**：同一实例在两套权重之间来回换入换出，20B 一次要 40 秒以上。
 
@@ -193,6 +217,9 @@ node tools/wf2api.cjs <workflow.json> /tmp/oi.json <saveImageId> /tmp/api.json \
 - **`'NoneType' object has no attribute 'shape'`（`GetImageSize`/GH 节点）** → 孤海 `LoadImageGoohai` 读的是前端 clipspace 临时图，纯 API 提交时那些文件多半已被清；用 `--gh-image` 换成原生 `LoadImage`。
 - **`SolidMask` 出来全黑/全白反了** → 它的 `value` 范围是 **0~1**，不是 0~255。
 - **`edit_image` 跑超大原图极慢或输出巨大** → `GH_CropRestore` 按画布尺寸回贴，实测 16441×7370 的输入会产出 1.2 亿像素；`edit.maxCanvas`（默认 4096）会先在链首缩画布。
+- **出图特别慢、或 20B/超分 OOM，而 ComfyUI 看着一切正常** → 聊天模型正占着那 8 张卡：`/image-mode status` 看每卡空闲，再 `/image-mode image`。
+- **`/image-mode image` 报 `systemctl stop` 失败** → 单元在 `/etc/systemd/system` 而 sudo 要密码；给这条配 NOPASSWD，或把 `mode.sudo` 关掉。
+- **切到出图模式后 pi 不再回话** → 停掉的聊天模型就是 pi 自己在用的那个；配 `mode.fallbackProvider`/`fallbackModel` 让它自动切到别处（没有备用就手动 `/model`）。
 
 ## License
 

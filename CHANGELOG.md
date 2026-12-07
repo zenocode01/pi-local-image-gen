@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0 - 2026-12-07
+
+- 新增 `/image-mode`：聊天模型（文本）与 ComfyUI（生图）抢同一批卡时的显存切换。原来是一条 `~/comfy-mode.sh`，现在进插件，三个子命令：
+  - `/image-mode status` → 聊天服务 `is-enabled`/`is-active` + `/health` + 每个网关对应卡的空闲显存，末尾给一句「现在该切什么」。每卡空闲读的是各网关自己的 `/system_stats.devices[0].vram_free`——**每个实例只看得见自己那张卡**（`--cuda-device N`），所以这个数就是该卡的真实空闲，与 `nvidia-smi` 差 20–30 MiB 是 torch 自己的开销。
+  - `/image-mode image` → `sudo systemctl stop` 聊天模型，**轮询到最紧那张卡也 ≥ `mode.freeMiB`** 才算就绪；等不到就照实报「最低仍只有 N MiB」，不假装成功。
+  - `/image-mode chat` → `start` 后等 `/health` 返回 ok（35B Q8 冷加载 60–90 s，就绪后切回）。
+- **切模式会顺手切 pi 自己的对话模型**：停掉的聊天模型很可能正是 pi 在用那个（本机默认就是 `strata-local/qwen4-unc-q8`），不切的话下一句话没人接。现在 `image` 停完自动 `pi.setModel()` 到 `mode.fallbackProvider/fallbackModel`，`chat` 就绪后切回 `backProvider/backModel`；只在当前模型正好是那个被停的服务时才动，找不到就只提醒手动 `/model`。
+- 启动提示加一条：每卡最低空闲不到 `freeMiB` 一半时才唠叨一句「跑 20B/超分前先 `/image-mode image`」，不每次都刷。
+- 配置新增 `mode` 段（`chatService`/`chatHealthUrl`/`freeMiB`/`sudo`/`imageWaitSec`/`chatWaitSec`/`fallback*`/`back*`），按字段合并到内置默认之上。单元装在 `/etc/systemd/system` 时走 `sudo -n`，所以要有 NOPASSWD；失败会带出 exit code 和 stderr，并提示两种解法。
+- 修 `session_start` 在 pi 1.8 下报 **stale ctx**：handler 里 `await` 之后再碰 `ctx.ui` 已经作废（`-p` 模式下直接崩掉整个进程并打印一大堆 bundle）。先拿住 `ui` 再 await，并把网关探活与显存采样并进同一个 `Promise.all`。
+
+实测（8×3080 Ti，聊天模型占着）：`status` 报每卡最低 697 MiB；`image` 停掉后 **2 s** 回到每卡 10.8–11.6 GB；`chat` 启回 **13 s** 就绪。
+
 ## 1.2.1 - 2026-11-30
 
 - 重写 `tools/wf2api.cjs`：拿「Qwen2.1-Turbo整合」的 5 条分支（移除 / 扩图 / 一致性 / SeedVR2 超分 / T2I+PE）做验收，现在 **5/5 一条命令转 API 并提交成功**（热实例 15–54 s，冷实例首轮 300–360 s）。内置的规则全部来自实测：

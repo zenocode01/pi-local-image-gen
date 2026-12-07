@@ -1,6 +1,6 @@
 {
   "name": "pi-local-image-gen",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "pi 扩展：把本地 ComfyUI 集群接成 generate_image / edit_image / upscale_image 三个工具，多模型可选（/image-model 切换默认）",
   "type": "module",
   "license": "MIT",
