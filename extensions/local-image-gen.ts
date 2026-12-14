@@ -80,6 +80,13 @@ type ModeSpec = {
 	sudo: boolean; // systemctl 走 sudo -n(单元装在 /etc/systemd/system 时非 root 停不了)
 	imageWaitSec: number; // 等显存释放的超时
 	chatWaitSec: number; // 等聊天服务就绪的超时
+	// ComfyUI 的 systemd 单元名。聊天模型的 prompt-path 缓冲要落在**每张卡**上, 而 ComfyUI
+	// 实例一起来就把整卡显存池占住(实测 8×3080Ti: strata 8.6GB + ComfyUI 9GB > 12GB),
+	// 两边同时在场时后起的那个起不来 —— strata 报 "too little free VRAM for the prompt path"
+	// 然后被 Restart=on-failure 反复重启。所以切聊天模式前先停这些单元, 切出图模式后再拉回来。
+	// 空数组 = 不管(卡够大的机器不需要)。
+	comfyUnits: string[];
+	comfyWaitSec: number; // 等 ComfyUI 单元停干净/起回来的超时
 	// 出图模式会停掉聊天模型, 而 pi 自己的对话模型常常就是它 → 停完把 pi 切到别处,
 	// 否则下一句话就没人接。chat 模式再切回来。找不到就只在输出里提醒手动 /model。
 	fallbackProvider?: string;
@@ -172,6 +179,8 @@ const DEFAULT_CLUSTER: Cluster = {
 		sudo: true,
 		imageWaitSec: 60,
 		chatWaitSec: 150, // llama.cpp 加载 35B Q8 实测 60–90s, 留足余量
+		comfyUnits: [],
+		comfyWaitSec: 60,
 		fallbackProvider: "qwen-work02",
 		fallbackModel: "qwen4-35b-a3b-custom-qwen4-uncensored-ad-q6k",
 		backProvider: "strata-local",
@@ -797,6 +806,42 @@ export default function (pi: ExtensionAPI) {
 		return ok ? null : `${provider}/${model} 切不过去(缺 key?), 要手动 /model`;
 	}
 
+	// 停掉 ComfyUI 单元并等网关真的消失。只看 is-active 不够: 单元停了到显存还回来还有一截。
+	async function stopComfy(ctx: ExtensionCommandContext, m: ModeSpec, t0: number): Promise<string | null> {
+		if (!m.comfyUnits.length) return null;
+		ctx.ui.setStatus("image-mode", `停 ${m.comfyUnits.length} 个 ComfyUI 实例…`);
+		const stop = await systemctl(m, "stop", ...m.comfyUnits);
+		if (stop.code !== 0)
+			return `systemctl stop ${m.comfyUnits.join(" ")} 失败(exit ${stop.code}): ${stop.text.slice(0, 160) || "无输出"}`;
+		const deadline = Date.now() + m.comfyWaitSec * 1000;
+		for (;;) {
+			const vram = await vramFree();
+			if (!vram.length) return null;
+			if (Date.now() >= deadline) return `ComfyUI 还有 ${vram.length} 个网关在跑(最低 ${lowest(vram)} MiB), 聊天模型可能起不来`;
+			ctx.ui.setStatus("image-mode", `等 ComfyUI 退干净… ${Math.round((Date.now() - t0) / 1000)}s, 还有 ${vram.length} 个网关`);
+			await sleep(2000);
+		}
+	}
+
+	// 出图模式要把 ComfyUI 拉回来 —— 光停掉聊天模型而网关是死的, 一样没图可出
+	async function startComfy(ctx: ExtensionCommandContext, m: ModeSpec, t0: number): Promise<string | null> {
+		if (!m.comfyUnits.length) return null;
+		const want = allPorts().length;
+		if ((await vramFree()).length >= want) return null;
+		ctx.ui.setStatus("image-mode", `拉起 ${m.comfyUnits.length} 个 ComfyUI 实例…`);
+		const start = await systemctl(m, "start", ...m.comfyUnits);
+		if (start.code !== 0)
+			return `systemctl start ${m.comfyUnits.join(" ")} 失败(exit ${start.code}): ${start.text.slice(0, 160) || "无输出"}`;
+		const deadline = Date.now() + m.comfyWaitSec * 1000;
+		for (;;) {
+			const vram = await vramFree();
+			if (vram.length >= want) return null;
+			if (Date.now() >= deadline) return `ComfyUI 只起来 ${vram.length}/${want} 个网关`;
+			ctx.ui.setStatus("image-mode", `等 ComfyUI 就绪… ${Math.round((Date.now() - t0) / 1000)}s, ${vram.length}/${want} 网关`);
+			await sleep(2000);
+		}
+	}
+
 	async function reportStatus(ctx: ExtensionCommandContext, m: ModeSpec) {
 		const [st, vram] = await Promise.all([chatState(m), vramFree()]);
 		const lo = lowest(vram);
@@ -824,8 +869,17 @@ export default function (pi: ExtensionAPI) {
 	async function toImage(ctx: ExtensionCommandContext, m: ModeSpec) {
 		const t0 = Date.now();
 		if ((await chatState(m)).active !== "active") {
+			// 聊天模型已经停了, 但 ComfyUI 未必在跑 —— 补上, 否则这句「就绪」是假的
+			const comfyNote = await startComfy(ctx, m, t0);
 			const vram = await vramFree();
-			ctx.ui.notify(`已经是出图模式: ${m.chatService} 停着, 每卡空闲最低 ${lowest(vram)} MiB\n${vramLine(vram)}`, "info");
+			ctx.ui.notify(
+				[
+					`已经是出图模式: ${m.chatService} 停着`,
+					comfyNote ?? "",
+					`每卡空闲最低 ${lowest(vram)} MiB\n${vramLine(vram)}`,
+				].filter(Boolean).join("\n"),
+				comfyNote ? "warning" : "info",
+			);
 			return;
 		}
 		ctx.ui.setStatus("image-mode", `停 ${m.chatService} 腾显存…`);
@@ -845,9 +899,11 @@ export default function (pi: ExtensionAPI) {
 			lo = lowest(vram);
 			ctx.ui.setStatus("image-mode", `等显存释放… ${Math.round((Date.now() - t0) / 1000)}s, 最低 ${lo} MiB`);
 		}
+		// 聊天模型让出卡之后把 ComfyUI 拉起来, 否则网关是死的, 照样没图可出
+		const comfyNote = await startComfy(ctx, m, t0);
 		ctx.ui.setStatus("image-mode", undefined);
 		const secs = Math.round((Date.now() - t0) / 1000);
-		const enough = lo >= m.freeMiB;
+		const enough = lo >= m.freeMiB && !comfyNote;
 		// 先给 pi 换个能说话的模型, 再报告
 		let modelNote = "";
 		if (ctx.model?.provider === m.backProvider) {
@@ -856,6 +912,7 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.notify(
 			[
 				enough ? `✔ 出图模式就绪(${secs}s): ${m.chatService} 已停` : `⚠ 等了 ${secs}s, 最低仍只有 ${lo} MiB(要 ≥ ${m.freeMiB}) —— 卡上还有别的东西占着`,
+				comfyNote ?? "",
 				`每卡空闲(MiB): ${vramLine(vram)}`,
 				modelNote,
 			].filter(Boolean).join("\n"),
@@ -872,7 +929,9 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		ctx.ui.setStatus("image-mode", `启动 ${m.chatService}…`);
-		ctx.ui.notify(`⮕ 启动 ${m.chatService}, 等 /health ok(加载 35B 约 60–90s)…`, "info");
+		// 聊天模型的 prompt-path 要整卡, ComfyUI 还占着的话它会起不来(见 ModeSpec.comfyUnits)
+		const comfyNote = await stopComfy(ctx, m, t0);
+		ctx.ui.notify(`⮕ 启动 ${m.chatService}, 等 /health ok(加载 35B 实测 130–180s)…`, "info");
 		const start = await systemctl(m, "start", m.chatService);
 		if (start.code !== 0) {
 			ctx.ui.setStatus("image-mode", undefined);
@@ -896,15 +955,16 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.notify(
 			[
 				ok ? `✔ 聊天模式就绪(${secs}s): ${m.chatService} ${st.enabled}/${st.active}` : `⚠ 等了 ${secs}s 还没就绪(${st.active}, /health ${st.health})`,
+				comfyNote ?? "",
 				`每卡空闲(MiB): ${vramLine(vram)}`,
 				modelNote,
 			].filter(Boolean).join("\n"),
-			ok ? "info" : "warning",
+			ok && !comfyNote ? "info" : "warning",
 		);
 	}
 
 	pi.registerCommand("image-mode", {
-		description: "切换显存模式: 不带参数/status=看状态, image=停聊天模型给出图腾显存, chat=启回聊天模型",
+		description: "切换显存模式: 不带参数/status=看状态, image=停聊天模型+拉起 ComfyUI, chat=停 ComfyUI+启聊天模型",
 		getArgumentCompletions: (prefix: string) => {
 			const items = ["status", "image", "chat"].filter((v) => v.startsWith(prefix)).map((v) => ({ value: v, label: v }));
 			return items.length ? items : null;

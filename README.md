@@ -40,18 +40,21 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 
 ```
 /image-mode status   # 聊天服务 + 网关 + 每卡空闲显存 + 现在该不该切
-/image-mode image    # 停聊天模型，等每张卡真的空出来给出图
-/image-mode chat     # 启回聊天模型，等 /health ok
+/image-mode image    # 停聊天模型，等每张卡真的空出来，再把 ComfyUI 拉起来
+/image-mode chat     # 停 ComfyUI，启回聊天模型，等 /health ok
 ```
 
+**两头都要管，少一头就切不干净。** 12GB 卡上聊天模型（8.6GB）加 ComfyUI（9GB）装不下，谁后起谁起不来——strata 会报 `too little free VRAM for the prompt path` 然后被 `Restart=on-failure` 反复重启，`/health` 一直连不上。所以 `chat` 先停 `mode.comfyUnits` 并**等网关真的消失**（只看 `is-active` 不够，单元停了到显存还回来还有一截），`image` 反过来把 ComfyUI 拉回来——光停掉聊天模型而网关是死的，一样没图可出。
+
 - **`status`** 报 `is-enabled`/`is-active`、`/health` 结果、每个网关对应卡的空闲显存（每个 ComfyUI 实例只看得见自己那张卡，所以 `/system_stats` 的 `vram_free` 就是那张卡的真实数字，与 `nvidia-smi` 差 20–30 MiB 是 torch 自己的开销），最后给一句「现在该切什么」。
-- **`image`** 停掉 systemd 单元后**轮询显存而不是 sleep**：最紧那张卡也超过 `mode.freeMiB` 才算就绪；等不到就照实报「最低仍只有 N MiB」，不假装成功。
-- **`chat`** 同理，等 `/health` 返回 ok。实测本机 35B Q8 冷启动 60–90 s，权重页还在 page cache 时 13 s；上限由 `mode.chatWaitSec` 控制。
+- **`image`** 停掉 systemd 单元后**轮询显存而不是 sleep**：最紧那张卡也超过 `mode.freeMiB` 才算就绪；等不到就照实报「最低仍只有 N MiB」，不假装成功。之后把 `mode.comfyUnits` 拉回来。
+- **`chat`** 先停 `mode.comfyUnits` 等网关退干净，再启动聊天模型并等 `/health` 返回 ok。上限由 `mode.chatWaitSec` 控制：**strata 加载 62GB 自定义 Q8 实测 130–180 s**，llama.cpp 35B Q8 是 60–90 s，按实际后端给。
+- **聊天模型必须是 systemd 单元**。手动 `strata serve` 起的进程不在任何单元里，`/image-mode` 停不掉它——`status` 会显示 `inactive` 而 `/health` 却是 ok，两个信号对不上。
 - **切模型**：出图模式停掉的很可能就是 pi 自己在用的对话模型，所以停完会 `pi.setModel()` 切到 `mode.fallbackProvider`/`fallbackModel`（只在当前模型正好是 `backProvider` 时切），`chat` 就绪后切回来。找不到或切不过去就只在输出里提醒手动 `/model`。
 - 启动时如果最紧那张卡的空闲**不到 `freeMiB` 的一半**，会额外提醒一句「跑 20B/超分前先 `/image-mode image`」，免得每次启动都唠叨。
 - 单元装在 `/etc/systemd/system` 时走 `sudo -n systemctl`，所以本机账号要配 NOPASSWD（或关掉 `mode.sudo`）。
 
-实测（8×3080 Ti，聊天模型占着）：`status` 报每卡最低 697 MiB；`image` 停掉后 2 秒回到每卡 10.8–11.6 GB；`chat` 启回 13 秒就绪。
+实测（8×3080 Ti，strata Qwen4-35B-A3B SC117 Q8）：`image` 停聊天模型后每卡回到 11651 MiB，zimage 出图 18.3 s；`chat` 走新路径 130 s 就绪。
 
 以前这些事靠 home 目录下一个 `comfy-mode.sh`，现在插件里直接能用。
 
@@ -143,7 +146,7 @@ pi -e git:github.com/zenocode01/pi-local-image-gen
 | `edit` | 局部编辑/扩图配置：`unet`/`te`/`teType`/`vae`/`ports`/`sigmas`(`ManualSigmas` 9 段)/`longest`(送进 DiT 的长边, 超它会语义漂移)/`grow`(遮罩框外扩系数)/`maxCanvas`(画布长边上限, 默认 4096)/`loras.<op>`(`name`+`strength`+`note`)。**`unet`/`te`/`vae` 要与 `models.qwen` 用完全相同的路径字符串**，否则同一份文件会被当成两个模型反复换入换出 |
 | `expert` / `donor` | DisTorch 配额串与捐赠设备，如 `"cuda:0,11gb;cpu,*"` |
 | `ports` | 该模型可用的 ComfyUI 端口列表；每个端口同一时刻只跑一个请求，全忙会明确报「换 model」而不是排队死等 |
-| `mode` | 显存模式（`/image-mode`）：`chatService`(systemd 单元) / `chatHealthUrl`(就绪判定) / `freeMiB`(出图时每卡最小空闲) / `sudo` / `imageWaitSec` / `chatWaitSec` / `fallbackProvider`+`fallbackModel`(停聊天模型后 pi 切到哪) / `backProvider`+`backModel`(切回哪)。按字段合并到内置默认之上 |
+| `mode` | 显存模式（`/image-mode`）：`chatService`(systemd 单元) / `chatHealthUrl`(就绪判定) / `freeMiB`(出图时每卡最小空闲) / `comfyUnits`(切聊天模式前停掉、切出图模式后拉起的 ComfyUI 单元，留空=不管) / `comfyWaitSec` / `sudo` / `imageWaitSec` / `chatWaitSec` / `fallbackProvider`+`fallbackModel`(停聊天模型后 pi 切到哪) / `backProvider`+`backModel`(切回哪)。按字段合并到内置默认之上 |
 
 **给不同模型分配不同实例（`ports` 不重叠）很重要**：同一实例在两套权重之间来回换入换出，20B 一次要 40 秒以上。
 

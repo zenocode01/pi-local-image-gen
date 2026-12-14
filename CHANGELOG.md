@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 - 2026-12-14
+
+- **`/image-mode` 现在两头都管**。之前 `chat` 只 `systemctl start` 聊天模型，`image` 只 `stop`，ComfyUI 那一头没人管——在 8×3080Ti 12GB 上这是致命的：strata 的 prompt-path 缓冲要落在**每张卡**上，而 8 个 ComfyUI 实例一起来就把整卡显存池占住（实测 strata 8.6GB + ComfyUI 9GB > 12GB），于是 `chat` 之后 strata 报 `the GPU has too little free VRAM for the prompt path` 直接退出，被 `Restart=on-failure` 反复重启，`/health` 一直连不上。
+  - 新增 `mode.comfyUnits`（systemd 单元名数组，默认空=不管）与 `mode.comfyWaitSec`。
+  - `chat` → 先停 `comfyUnits` 并**轮询到网关真的消失**（只看 `is-active` 不够，单元停了到显存还回来还有一截），再启动聊天模型。
+  - `image` → 聊天模型让出卡之后**把 ComfyUI 拉回来**。之前停完就完事，网关是死的，照样没图可出；`image` 的「已经是出图模式」早退分支同样补上，否则那句就绪是假的。
+  - 两边的失败都进最终报告并把严重级别降到 warning，不再假装成功。
+- 命令说明改成 `image=停聊天模型+拉起 ComfyUI, chat=停 ComfyUI+启聊天模型`。
+- 实测（本机 strata Qwen4-35B-A3B SC117 Q8 + 8×comfyui）：`chat` 走新路径 **130s** 就绪；`image` 停聊天模型后每卡回到 **11651 MiB**，zimage 出图 **18.3s**。
+- 聊天模型冷加载耗时修正为 **130–180s**（原来文档写 60–90s，那是 llama.cpp 的数字；strata 加载 62GB 自定义 Q8 实测 178s，`mode.chatWaitSec` 要给到 240）。
+
 ## 1.3.0 - 2026-12-07
 
 - 新增 `/image-mode`：聊天模型（文本）与 ComfyUI（生图）抢同一批卡时的显存切换。原来是一条 `~/comfy-mode.sh`，现在进插件，三个子命令：
